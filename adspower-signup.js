@@ -1,26 +1,27 @@
 /**
- * adspower-signup.js — AdsPower 浏览器 + Puppeteer 注册脚本
+ * adspower-signup.js — AdsPower 浏览器 + Puppeteer 任务调度器
  *
- * 通过 AdsPower Local API 创建新浏览器环境（带固定代理），用 Puppeteer 连接，
- * 执行 Adsterra Publisher 注册流程，完成后自动删除环境。
+ * 通过 AdsPower Local API 连接固定浏览器环境（带固定代理），用 Puppeteer 执行
+ * Adsterra Publisher 的 REGISTER（注册）和 LOGIN（登录）任务。
  *
  * 用法：
  *   node adspower-signup.js
  *
  * 前置条件：
  *   - AdsPower 客户端已启动，Local API 已开启（端口 50325）
- *   - crawler_task 表中有 REGISTER 类型的待处理任务
+ *   - crawler_task 表中有 REGISTER 或 LOGIN 类型的待处理任务
  */
 
 import puppeteer from 'puppeteer-core';
 import { signupCrawler } from './signup.js';
+import { loginCrawler } from './login.js';
 import { getTask, updateTaskStatus, incrementRetryCount } from './shared/db.js';
 
 // ==================== 配置 ====================
 
 const ADSPOWER_API = 'http://127.0.0.1:50325';
-const ADSPOWER_API_KEY = 'eff07fd8e7e01eaadfd547a394b70fe8008fbf3dd5166600';
-const ADSPOWER_PROFILE_ID = 'k1j9jsy9'; // 固定环境，常驻复用
+const ADSPOWER_API_KEY = 'a433b8a9ac1750d335388e902e907fde00a393b729dd7727';
+const ADSPOWER_PROFILE_ID = 'k1jdy3vm'; // 固定环境，常驻复用
 
 // 固定代理配置（SOCKS5）
 const FIXED_PROXY_HOST = '104.233.202.50';
@@ -524,7 +525,7 @@ async function waitForTaskInterval() {
 }
 
 async function executeTask(task) {
-    console.log(`\n========== 处理任务 #${task.id} ==========`);
+    console.log(`\n========== 处理任务 #${task.id} (类型: ${task.task_type}) ==========`);
     console.log(`   用户名: ${task.username}, 邮箱: ${task.email}`);
 
     await updateTaskStatus(task.id, 'processing');
@@ -534,10 +535,25 @@ async function executeTask(task) {
 
     let result;
     try {
-        result = await signupCrawler(task, proxy, browser);
+        if (task.task_type === 'LOGIN') {
+            // loginCrawler 不自己建上下文，需由调度器创建并在任务结束后关闭
+            const context = await browser.createBrowserContext();
+            try {
+                result = await loginCrawler(task, proxy, null, { browser, context });
+            } finally {
+                await context.close().catch(() => {});
+            }
+        } else {
+            result = await signupCrawler(task, proxy, browser);
+        }
     } catch (err) {
-        console.error('💥 注册流程异常:', err.message);
+        console.error(`💥 ${task.task_type === 'LOGIN' ? '登录' : '注册'}流程异常:`, err.message);
         result = { success: false, retryable: true, error: err.message };
+    }
+
+    // loginCrawler 对“提交后未跳转”只返回 success:false，无 retryable → 视为可重试
+    if (task.task_type === 'LOGIN' && !result.success && result.retryable === undefined) {
+        result = { ...result, retryable: true, error: result.error || '登录未跳转（页面未进入控制台）' };
     }
 
     console.log(`\n========== 任务 #${task.id} 结果 ==========`);
@@ -560,15 +576,13 @@ async function executeTask(task) {
 }
 
 async function mainLoop() {
-    console.log('🚀 AdsPower + Puppeteer 注册调度器\n');
+    console.log('🚀 AdsPower + Puppeteer 注册/登录调度器\n');
     console.log('='.repeat(60));
 
     while (!shuttingDown) {
         try {
-            await ensureBrowser();
-
-            console.log('\n📋 获取 REGISTER 任务...');
-            const task = await getTask(['REGISTER']);
+            console.log('\n📋 获取 REGISTER/LOGIN 任务...');
+            const task = await getTask(['REGISTER', 'LOGIN']);
             if (!task) {
                 await sleep(POLL_INTERVAL);
                 continue;
@@ -576,6 +590,9 @@ async function mainLoop() {
 
             await waitForTaskInterval();
             if (shuttingDown) break;
+
+            // 仅在有任务时连接并自检出口 IP，避免空轮询反复消耗代理流量
+            await ensureBrowser();
             await executeTask(task);
         } catch (e) {
             if (e.adspowerFatal) throw e;
