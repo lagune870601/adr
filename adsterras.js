@@ -16,6 +16,9 @@
  * 每轮访问用全新浏览器进程 + 独立隐私上下文 + 上下文级 SOCKS5 代理；
  * 访问前先用轻量 IP 接口确认出口 IP：若本次进程已使用过则更换端点重试；
  * 达到尝试上限仍找不到未使用过的出口 IP 时，跳过本轮访问。
+ *
+ * 代理来源：US 走 NovProxy 白名单接口；JP/KR 走 NovProxy 带账号端点
+ * （用户名内嵌 region，每次新连接轮换出口 IP），因为白名单接口的 JP/KR 节点不可用。
  */
 
 import { launch } from 'cloakbrowser/puppeteer';
@@ -51,6 +54,15 @@ const PROXY_API_URL = (region) =>
     `https://white.novproxy.com/white/api?region=${encodeURIComponent(region)}` +
     '&num=1000&time=1&format=1&type=txt';
 const PROXY_LIST_REFRESH_MS = 30 * 60 * 1000;
+// NovProxy 带账号端点：用户名内嵌 region，可稳定拿到 JP/KR 且每次新连接轮换出口 IP。
+// 白名单接口（PROXY_API_URL）的 JP/KR 区域当前指向不可用节点，故 JP/KR 改走该端点。
+const AUTH_PROXY_HOST = process.env.NOVPROXY_AUTH_HOST || 'us.novproxy.io';
+const AUTH_PROXY_PORT = parsePositiveInt(process.env.NOVPROXY_AUTH_PORT, 1000);
+const AUTH_PROXY_USER = process.env.NOVPROXY_AUTH_USER || '7nah19794';
+const AUTH_PROXY_PASS = process.env.NOVPROXY_AUTH_PASS || 'e44sjgeu';
+const AUTH_PROXY_REGIONS = new Set(['JP', 'KR']);
+const AUTH_PROBE_ATTEMPTS = 10;
+const AUTH_RETRY_DELAY_MS = 1000;
 // 端点碰撞后冷却：等它的出口 IP 轮换（time=1 约 1 分钟）
 const PROXY_COOLDOWN_MS = 60 * 1000;
 // 探测失败后的冷却，比碰撞短
@@ -391,11 +403,18 @@ async function closeSlot(slot) {
     }
 }
 
-async function createProxyContext(browser, proxyKey) {
+async function createProxyContext(browser, proxyUrl) {
     if (typeof browser.createBrowserContext !== 'function') {
         throw new Error('当前浏览器不支持 createBrowserContext');
     }
-    return browser.createBrowserContext({ proxyServer: `socks5://${proxyKey}` });
+    return browser.createBrowserContext({ proxyServer: proxyUrl });
+}
+
+/** 构造某区域的带账号 SOCKS5 端点（region 通过用户名切换） */
+function authProxyUrl(region) {
+    const user = `${AUTH_PROXY_USER}-region-${region}`;
+    return `socks5://${encodeURIComponent(user)}:${encodeURIComponent(AUTH_PROXY_PASS)}` +
+        `@${AUTH_PROXY_HOST}:${AUTH_PROXY_PORT}`;
 }
 
 // ==================== 代理列表（按区域隔离） ====================
@@ -511,11 +530,10 @@ async function readFingerprint(page) {
     }
 }
 
-async function probeCandidate(browser, ep) {
-    const key = endpointKey(ep);
+async function probeCandidate(browser, { key, url }) {
     let ctx = null;
     try {
-        ctx = await createProxyContext(browser, key);
+        ctx = await createProxyContext(browser, url);
         activeContexts.add(ctx);
 
         const page = await ctx.newPage();
@@ -541,10 +559,47 @@ async function closeCandidate(c) {
 
 /**
  * 在尝试上限内找到一个出口 IP 未被本进程使用过的上下文。
- * 并行的候选会保留第一个命中者，其余关闭；碰撞端点冷却后重试。
+ * JP/KR 走带账号端点（每次新连接轮换出口 IP）；
+ * US 走白名单端点列表，并行的候选会保留第一个命中者，其余关闭，碰撞端点冷却后重试。
  * 找不到则返回 null（调用方跳过本轮）。
  */
-async function acquireUniqueProxy(browser, region) {
+async function acquireUniqueProxy(browser, shift) {
+    if (shift.proxyMode === 'auth') return acquireAuthProxy(browser, shift);
+    return acquireListProxy(browser, shift.region);
+}
+
+async function acquireAuthProxy(browser, shift) {
+    const url = authProxyUrl(shift.region);
+    const key = `auth:${shift.region}`;
+
+    for (let attempt = 1; attempt <= AUTH_PROBE_ATTEMPTS && !stopping; attempt++) {
+        const r = await probeCandidate(browser, { key, url });
+
+        if (stopping) {
+            await closeCandidate(r);
+            return null;
+        }
+        if (!r.ip) {
+            tslog(`   ⚠️ [${tag(shift)}] 认证端点探测失败（${attempt}/${AUTH_PROBE_ATTEMPTS}）`);
+            await closeCandidate(r);
+            await sleep(AUTH_RETRY_DELAY_MS);
+            continue;
+        }
+        if (usedIPs.has(r.ip)) {
+            tslog(`   🔁 [${tag(shift)}] 出口 IP 重复 ${r.ip}，换新连接重试` +
+                `（${attempt}/${AUTH_PROBE_ATTEMPTS}）`);
+            await closeCandidate(r);
+            continue;
+        }
+        usedIPs.add(r.ip);
+        tslog(`   🌍 出口 IP: ${r.ip} | 认证端点 region=${shift.region}`);
+        return r;
+    }
+
+    return null;
+}
+
+async function acquireListProxy(browser, region) {
     const tried = new Set();
     let attempts = 0;
 
@@ -556,7 +611,10 @@ async function acquireUniqueProxy(browser, region) {
         attempts += batch.length;
         for (const ep of batch) tried.add(endpointKey(ep));
 
-        const results = await Promise.all(batch.map(ep => probeCandidate(browser, ep)));
+        const results = await Promise.all(batch.map(ep => {
+            const key = endpointKey(ep);
+            return probeCandidate(browser, { key, url: `socks5://${key}` });
+        }));
 
         if (stopping) {
             await Promise.all(results.map(closeCandidate));
@@ -655,7 +713,7 @@ async function visitWithSlot(state, shift, slot, params) {
     let skipped = false;
 
     try {
-        const picked = await acquireUniqueProxy(slot.browser, shift.region);
+        const picked = await acquireUniqueProxy(slot.browser, shift);
         if (!picked) {
             tslog(`⏭️ [${t}] 链接 #${linkNo} 跳过本次访问：未获取到未使用过的出口 IP`);
             skipped = true;
@@ -719,14 +777,16 @@ async function runLinkLoop(link, shift, params) {
             if (stopping) break;
         }
 
-        try {
-            await ensureProxyList(shift.region);
-        } catch (e) {
-            tslog(`⚠️ [${tag(shift)}] 链接 #${state.index + 1} 获取代理列表失败: ` +
-                `${e.message}，跳过本次访问`);
-            state.events.shift();
-            finishRound(shift, true);
-            continue;
+        if (shift.proxyMode !== 'auth') {
+            try {
+                await ensureProxyList(shift.region);
+            } catch (e) {
+                tslog(`⚠️ [${tag(shift)}] 链接 #${state.index + 1} 获取代理列表失败: ` +
+                    `${e.message}，跳过本次访问`);
+                state.events.shift();
+                finishRound(shift, true);
+                continue;
+            }
         }
 
         if (!await acquireSlot()) break;
@@ -766,12 +826,14 @@ async function runLinkRoundRobin(link, shift, params) {
     const state = { index: link.index, entry: { url: link.url }, events: [], day: null };
 
     while (!stopping) {
-        try {
-            await ensureProxyList(shift.region);
-        } catch (e) {
-            tslog(`⚠️ [${tag(shift)}] 链接 #${state.index + 1} 获取代理列表失败: ${e.message}`);
-            await sleep(1000);
-            continue;
+        if (shift.proxyMode !== 'auth') {
+            try {
+                await ensureProxyList(shift.region);
+            } catch (e) {
+                tslog(`⚠️ [${tag(shift)}] 链接 #${state.index + 1} 获取代理列表失败: ${e.message}`);
+                await sleep(1000);
+                continue;
+            }
         }
 
         if (!await acquireSlot()) break;
@@ -801,6 +863,7 @@ async function runLinkRoundRobin(link, shift, params) {
 function makeShift(name, region, tz, locale, weights, links, socials, visitsPerDay) {
     return {
         name, region, tz, locale, weights, socials, visitsPerDay,
+        proxyMode: AUTH_PROXY_REGIONS.has(region) ? 'auth' : 'white',
         links: links.map((url, index) => ({ url, index })),
         targetHosts: [...new Set(links.map(hostnameOf).filter(Boolean))],
     };
@@ -849,7 +912,10 @@ async function run() {
 
     console.log(`🚀 启动 CloakBrowser (adsterras ${shifts.length} 班社媒点击访问器)...`);
     for (const s of shifts) {
-        console.log(`📋 [${tag(s)}] 目标链接 ${s.links.length} 条 | 代理 region=${s.region} | ` +
+        const proxyDesc = s.proxyMode === 'auth'
+            ? `认证端点 region=${s.region}`
+            : `白名单 region=${s.region}`;
+        console.log(`📋 [${tag(s)}] 目标链接 ${s.links.length} 条 | 代理 ${proxyDesc} | ` +
             `时区 ${s.tz} | 语言 ${s.locale} | 日均 ${s.visitsPerDay}/链接`);
     }
     console.log(`📋 链接文件: ${params.urlsFile}`);
@@ -867,13 +933,15 @@ async function run() {
         `点击后停留: ${params.afterClickSec.toFixed(0)} 秒 | 点击率: 100%`);
     console.log(`🌍 出口策略: 每轮全新浏览器（独立 seed）+ 隐私上下文 + 出口 IP 去重`);
     console.log(`🖥️  模式: ${params.headless ? '无头' : '有窗口'} | 并发上限: ${slotPool.limit} 个浏览器`);
-    console.log(`📡 代理来源: NovProxy API（按区域缓存，每 ${PROXY_LIST_REFRESH_MS / 60000} 分钟刷新）`);
+    console.log(`📡 代理来源: US 白名单 API（每 ${PROXY_LIST_REFRESH_MS / 60000} 分钟刷新）；` +
+        `JP/KR 认证端点 ${AUTH_PROXY_HOST}:${AUTH_PROXY_PORT}（每次连接轮换 IP）`);
     console.log(`🔥 预热: 各链接访问时刻前 ${PREWARM_LEAD_MS / 1000} 秒启动浏览器\n`);
 
-    const init = await Promise.allSettled(shifts.map(s => ensureProxyList(s.region, true)));
+    const listShifts = shifts.filter(s => s.proxyMode !== 'auth');
+    const init = await Promise.allSettled(listShifts.map(s => ensureProxyList(s.region, true)));
     init.forEach((r, i) => {
         if (r.status === 'rejected') {
-            tslog(`⚠️  [${tag(shifts[i])}] 代理列表初始化失败: ${r.reason?.message || r.reason}`);
+            tslog(`⚠️  [${tag(listShifts[i])}] 代理列表初始化失败: ${r.reason?.message || r.reason}`);
         }
     });
 
