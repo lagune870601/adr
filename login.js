@@ -2,6 +2,7 @@ import os from 'os';
 import mysql from 'mysql2/promise';
 import { DB_CONFIG } from './shared/db.js';
 import { launchUnattachedAndAttach } from './shared/browser-launch.js';
+import { YopmailReader, extractVerificationCode } from './shared/yopmail.js';
 import {
     sleep,
     applyStealthPatches,
@@ -21,6 +22,21 @@ const MESSENGER_FORMATS = {
     'Instagram': { format: 'instagram', example: '@insta_user' },
     'Twitter':   { format: 'twitter',  example: '@twitter_user' },
 };
+
+/**
+ * 登录成功后的地址判定。登录页是 /login，登录成功后 SPA 会跳到根路径
+ * （dashboard 路由就是 "/"）或各业务页。
+ */
+function isLoggedInUrl(url) {
+    try {
+        const { pathname } = new URL(url);
+        if (pathname === '/login' || pathname.startsWith('/login/')) return false;
+        return pathname === '/' ||
+            /^\/(websites|stats|links|payouts|settings|tickets|offers|referrals|active-codes)(\/|$)/.test(pathname);
+    } catch (_) {
+        return false;
+    }
+}
 
 function generateRandomAccount(format) {
     const randomStr = () => Math.random().toString(36).substring(2, 10);
@@ -335,8 +351,128 @@ async function fillLoginForm(page, email, password) {
 }
 
 /**
+ * 登录后的邮箱 2FA 验证码步骤。
+ *
+ * 前端 bundle（publishers@2026.12.4）中验证码表单的选择器：
+ *   input[name="code"] / [data-testid="two-fa-code__code-field"]
+ *   [data-testid="two-fa-code__submit-button"]（文本 "Confirm login"）
+ *   [data-testid="two-fa-code__general-error"]（验证码错误提示）
+ * 提交接口：POST /login/2fa-code，重发：POST /login/2fa-code/resend
+ */
+async function isTwoFaCodePage(page) {
+    return page.evaluate(() => !!document.querySelector(
+        '[data-testid="two-fa-code__code-field"] input, [data-testid="two-fa-code__form"] input[name="code"], input[name="code"]'
+    )).catch(() => false);
+}
+
+async function enterTwoFaCode(page, code) {
+    const sel = '[data-testid="two-fa-code__code-field"] input, [data-testid="two-fa-code__form"] input[name="code"], input[name="code"]';
+    await page.waitForSelector(sel, { timeout: 30000 });
+    const input = await page.$(sel);
+    await input.click({ clickCount: 3 });
+    await input.type(String(code), { delay: 80 });
+    await sleep(500);
+    // 优先点 "Confirm login" 按钮；按钮仍禁用时回车提交
+    const clicked = await page.evaluate(() => {
+        const btn = document.querySelector('[data-testid="two-fa-code__submit-button"]')
+            || Array.from(document.querySelectorAll('button')).find(b => /confirm login/i.test(b.textContent || ''));
+        if (btn && !btn.disabled) { btn.click(); return true; }
+        return false;
+    });
+    if (!clicked) await page.keyboard.press('Enter');
+    return clicked;
+}
+
+async function waitTwoFaOutcome(page, timeoutMs = 25000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        await sleep(1000);
+        if (isLoggedInUrl(page.url())) return 'success';
+        const s = await page.evaluate(() => {
+            const onCode = !!document.querySelector(
+                '[data-testid="two-fa-code__code-field"] input, [data-testid="two-fa-code__form"] input[name="code"], input[name="code"]'
+            );
+            const errEl = document.querySelector('[data-testid="two-fa-code__general-error"], [data-testid="two-fa-code__error-message"]');
+            const body = (document.body?.innerText || '').replace(/\s+/g, ' ');
+            return {
+                onCode,
+                error: errEl ? (errEl.textContent || '').trim().slice(0, 120) : '',
+                failed: /invalid|incorrect|wrong|expired|too many/i.test(body),
+            };
+        }).catch(() => ({}));
+        if (s.error || s.failed) return 'error';
+        if (!s.onCode) {
+            // 离开验证码步骤即视为通过（登录成功后 SPA 可能落到任意业务路由）
+            try {
+                return new URL(page.url()).pathname.startsWith('/login') ? 'left-code-page' : 'success';
+            } catch (_) {
+                return 'left-code-page';
+            }
+        }
+    }
+    return 'timeout';
+}
+
+async function handleTwoFaLogin(page, emailPrefix) {
+    console.log('\n🔐 登录要求邮箱验证码（2FA），从 yopmail 获取...');
+    await page.screenshot({ path: 'step6-2fa-code-page.png', fullPage: false });
+
+    const reader = new YopmailReader();
+    const triedMessages = new Set();
+    const usedCodes = new Set();
+    try {
+        await reader.open(emailPrefix, { headless: isLinux });
+        console.log(`   ✅ yopmail 收件箱就绪: ${reader.page.url()}`);
+
+        const deadline = Date.now() + 240000;
+        while (Date.now() < deadline) {
+            const messages = await reader.listMessages();
+            const hits = messages.filter(m => /adsterra/i.test(m.text) && /verification\s*code/i.test(m.text));
+            console.log(`   📬 收件箱 ${messages.length} 封，验证码邮件 ${hits.length} 封`);
+
+            let attempted = false;
+            for (const m of hits) {
+                if (triedMessages.has(m.text)) continue;
+                triedMessages.add(m.text);
+
+                await reader.openMessage(m.index);
+                const mail = await reader.readMessage();
+                const code = extractVerificationCode(mail.bodyText || '');
+                if (!code) {
+                    console.log(`   ⚠️  未能从邮件提取验证码: ${m.text.slice(0, 60)}`);
+                    continue;
+                }
+                if (usedCodes.has(code)) continue;
+                usedCodes.add(code);
+
+                console.log(`   🔢 尝试验证码 ${code}（${m.text.slice(0, 60)}）`);
+                await enterTwoFaCode(page, code);
+                const outcome = await waitTwoFaOutcome(page);
+                if (outcome === 'success') {
+                    console.log('   ✅ 验证码通过，登录成功');
+                    return true;
+                }
+                console.log(`   ⚠️  验证码未通过 (${outcome})，等待新验证码...`);
+                attempted = true;
+                break;
+            }
+
+            await reader.refresh({ waitMs: 3000 });
+            if (!attempted) await sleep(7000);
+        }
+        console.log('   ⚠️  等待验证码超时');
+        return false;
+    } catch (e) {
+        console.log(`   ⚠️  2FA 流程失败: ${e.message}`);
+        return false;
+    } finally {
+        await reader.close().catch(() => {});
+    }
+}
+
+/**
  * 提交登录表单 - 先触发 Turnstile 等待 token，再提交表单
- * 返回 true 表示登录成功（页面跳转），false 表示需要继续等待
+ * 返回 'success' | '2fa' | false
  */
 async function submitLoginForm(page) {
     console.log('   🎯 触发 Turnstile 挑战...');
@@ -381,11 +517,13 @@ async function submitLoginForm(page) {
 
         // 检查 URL 是否已跳转
         const curUrl = page.url();
-        if (curUrl.includes('publishers.adsterra.com/websites') ||
-            curUrl.includes('publishers.adsterra.com/dashboard') ||
-            curUrl.includes('publishers.adsterra.com/home')) {
+        if (isLoggedInUrl(curUrl)) {
             console.log('   ✅ 登录成功！页面已跳转。');
-            return true;
+            return 'success';
+        }
+        if (await isTwoFaCodePage(page)) {
+            console.log('   🔐 页面已切换到邮箱验证码步骤。');
+            return '2fa';
         }
 
         // 检查 Turnstile token 是否已生成
@@ -491,11 +629,13 @@ async function submitLoginForm(page) {
     for (let i = 0; i < 15; i++) {
         await sleep(2000);
         const curUrl = page.url();
-        if (curUrl.includes('publishers.adsterra.com/websites') ||
-            curUrl.includes('publishers.adsterra.com/dashboard') ||
-            curUrl.includes('publishers.adsterra.com/home')) {
+        if (isLoggedInUrl(curUrl)) {
             console.log('   ✅ 登录成功！页面已跳转。');
-            return true;
+            return 'success';
+        }
+        if (await isTwoFaCodePage(page)) {
+            console.log('   🔐 页面已切换到邮箱验证码步骤。');
+            return '2fa';
         }
     }
 
@@ -755,7 +895,21 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
 
             // ==================== 步骤 6: 提交登录 ====================
             console.log('\n🔑 步骤 6: 提交登录...');
-            const loginSuccess = await submitLoginForm(publisherPage);
+            let loginResult = await submitLoginForm(publisherPage);
+
+            // 新版流程：密码校验通过后可能进入邮箱验证码步骤（2FA）
+            if (loginResult === '2fa') {
+                const emailPrefix = String(task.email || '').split('@')[0];
+                const ok = await handleTwoFaLogin(publisherPage, emailPrefix);
+                loginResult = ok ? 'success' : false;
+                if (ok) {
+                    // 等 SPA 完成跳转
+                    for (let i = 0; i < 10 && !isLoggedInUrl(publisherPage.url()); i++) {
+                        await sleep(1000);
+                    }
+                }
+            }
+            const loginSuccess = loginResult === 'success';
             let loginIp = null;     // 在 if 块外声明，后续打印需用到
             let cookiesJson = null; // 同上
 
