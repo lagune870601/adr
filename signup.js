@@ -3,6 +3,8 @@ import os from 'os';
 import mysql from 'mysql2/promise';
 import { DB_CONFIG } from './shared/db.js';
 import {loginCrawler} from "./login.js";
+import { YopmailReader } from './shared/yopmail.js';
+import { launchUnattachedAndAttach } from './shared/browser-launch.js';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const isLinux = os.platform() === 'linux';
@@ -448,127 +450,6 @@ async function waitForCloudflareChallenge(page, maxWaitMs = 90000) {
     return 'timeout';
 }
 
-// ==================== yopmail Cloudflare 盾保护 ====================
-
-/**
- * 只检测 yopmail 的 Cloudflare 5 秒盾状态，不触碰任何 DOM
- */
-async function yopmailShieldState(page) {
-    return page.evaluate(() => {
-        const title = document.title || '';
-        const text = document.body?.innerText || '';
-        const hasChallengeText = /just a moment|checking your browser|verify you are human|请稍候|正在检查|稍等/i.test(title + ' ' + text);
-        const hasChallengeFrame = Array.from(document.querySelectorAll('iframe'))
-            .some(f => /challenges\.cloudflare\.com|turnstile/i.test(f.src || ''));
-        const hasChallengeDom = !!document.querySelector('#challenge-stage, #challenge-form, .cf-turnstile');
-        return {
-            title,
-            hasChallengeText,
-            hasChallengeFrame,
-            hasChallengeDom,
-            active: hasChallengeText || hasChallengeFrame || hasChallengeDom,
-        };
-    });
-}
-
-/**
- * 等 yopmail 的 Cloudflare 盾自行通过；期间不做任何点击/删除
- */
-async function waitForYopmailShield(page, maxWaitMs = 60000) {
-    console.log('   ⏳ 检测 yopmail Cloudflare 盾...');
-    const start = Date.now();
-    while (Date.now() - start < maxWaitMs) {
-        const s = await yopmailShieldState(page).catch(() => null);
-        if (!s) return 'unknown';
-        if (!s.active) {
-            console.log(`   ✅ yopmail 盾已通过 (${Math.round((Date.now() - start) / 1000)}s)`);
-            return 'passed';
-        }
-        console.log(`   🔄 yopmail 盾进行中... (${Math.round((Date.now() - start) / 1000)}s) title="${s.title}"`);
-        await sleep(2000);
-    }
-    console.log('   ⚠️  yopmail 盾等待超时，继续尝试...');
-    return 'timeout';
-}
-
-/**
- * 只清理明确的广告容器；Cloudflare 盾激活时完全跳过，
- * 避免把 Turnstile 的遮挡层/弹窗当成广告一起关掉
- */
-async function dismissYopmailAds(page) {
-    const shield = await yopmailShieldState(page).catch(() => ({ active: false }));
-    if (shield.active) {
-        console.log('   🛡️  Cloudflare 盾激活中，跳过广告清理');
-        return false;
-    }
-
-    const AD_SCOPE = [
-        'ins.adsbygoogle',
-        '[id^="google_ads"]',
-        '[id*="google_ads"]',
-        '[id*="advert"]',
-        '[class*="advert"]',
-        '[id*="popunder"]',
-        '[class*="popunder"]',
-        'iframe[src*="googlesyndication"]',
-        'iframe[src*="doubleclick"]',
-    ].join(', ');
-
-    await page.evaluate((adScope) => {
-        document.querySelectorAll(adScope).forEach(el => { try { el.remove(); } catch (_) {} });
-        document.querySelectorAll(`${adScope} button, ${adScope} [class*="close" i]`).forEach(el => {
-            try { el.click(); } catch (_) {}
-        });
-    }, AD_SCOPE).catch(() => {});
-    return true;
-}
-
-/**
- * 进入邮箱后等待收件箱就绪：Cloudflare 盾可能延迟出现，
- * 期间只观察状态，不点击/删除任何元素；最多等待 maxWaitMs
- */
-async function waitForInboxReady(page, maxWaitMs = 60000) {
-    console.log(`   ⏳ 等待收件箱就绪（最多 ${Math.round(maxWaitMs / 1000)}s，观察 Cloudflare 盾）...`);
-    const start = Date.now();
-    while (Date.now() - start <= maxWaitMs) {
-        const s = await page.evaluate(() => {
-            const title = document.title || '';
-            const text = document.body?.innerText || '';
-            const shield = /just a moment|checking your browser|verify you are human|请稍候|正在检查/i.test(title + ' ' + text)
-                || Array.from(document.querySelectorAll('iframe')).some(f => /challenges\.cloudflare\.com|turnstile/i.test(f.src || ''))
-                || !!document.querySelector('#challenge-stage, #challenge-form, .cf-turnstile');
-            const out = {
-                url: location.href,
-                title,
-                shield,
-                nbmail: document.getElementById('nbmail')?.innerText || '',
-                hasInbox: !!document.getElementById('ifinbox'),
-            };
-            try {
-                const doc = document.getElementById('ifinbox')?.contentDocument;
-                if (doc) {
-                    out.itemCount = doc.querySelectorAll('.m').length;
-                    const m = (doc.body?.innerHTML || '').match(/finrmail\(([^)]*)\)/);
-                    out.finrmail = m ? m[1].replace(/\s+/g, '') : null;
-                }
-            } catch (e) {
-                out.inboxError = e.message;
-            }
-            return out;
-        }).catch(e => ({ error: e.message }));
-
-        const elapsed = Math.round((Date.now() - start) / 1000);
-        console.log(`      [${elapsed}s] shield=${s.shield} title="${s.title}" nbmail="${s.nbmail}" items=${s.itemCount} finrmail=${s.finrmail ?? '-'}`);
-        if (s.itemCount > 0) {
-            console.log('   ✅ 收件箱已出现邮件');
-            return 'mail';
-        }
-        await sleep(3000);
-    }
-    console.log('   ⏳ 收件箱等待结束，仍未看到邮件');
-    return 'timeout';
-}
-
 /**
  * @param {object} task - 任务对象 { id, username, email, ... }
  * @param {object} proxy - 代理对象 { host, port, username, password, url }
@@ -590,6 +471,10 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
     const loginName = task.username.replace(/\s+/g, '').toLowerCase() + Math.random().toString(36).substring(2, 6);
     console.log(`🔑 登录名: ${loginName}\n`);
 
+    // 非外部浏览器：直接裸启动到注册页，等 Cloudflare 通过后再 attach
+    // 外部浏览器（AdsPower）走原路径：首页 -> 弹窗 -> 新标签页
+    const directSignup = !isExternalBrowser;
+
     // 预 SIGN UP 阶段重试循环（最多 5 次）
     const MAX_RETRIES = 5;
     let signupClicked = false;
@@ -602,6 +487,20 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
         let browser;
         let proxyManager;  // 用于 confirm link 阶段的代理
         let context = null; // 外部浏览器模式下，每次尝试使用独立上下文
+        let rawLaunch = null; // 裸启动句柄（非外部浏览器）
+        let signupPage = null; // 裸启动后接管的注册页
+
+        // 统一关闭：裸启动场景下走 rawLaunch.close，确保杀掉 Chrome 进程树并清理临时 profile
+        const closeBrowser = async () => {
+            if (isExternalBrowser) return;
+            if (rawLaunch) {
+                try { await rawLaunch.close(); } catch (_) {}
+                rawLaunch = null;
+            } else if (browser) {
+                try { await browser.close(); } catch (_) {}
+            }
+            browser = null;
+        };
 
         try {
             if (isExternalBrowser) {
@@ -614,37 +513,35 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                 console.log(`🖥️  当前平台: ${platform} (${isLinux ? '无头模式' : '窗口模式'})`);
                 console.log(`   📡 代理: ${proxy.host}:${proxy.port}`);
 
-                // 启动 CloakBrowser - 临时写死为无头模式进行测试
-                browser = await launch({
+                // 两阶段启动：先裸启动让 Cloudflare Turnstile 以真实浏览器身份完成，
+                // 之后再 attach CDP，避免注册页从一开始就被判定为自动化。
+                console.log('🚀 裸启动 CloakBrowser 并打开注册页（45s 后接管）...');
+                rawLaunch = await launchUnattachedAndAttach({
+                    url: 'https://beta.publishers.adsterra.com/signup/',
+                    proxyUrl: proxy.url,
                     headless: isLinux,
-                    proxy: proxy.url,
-                    humanize: true,
-                    timezone: 'America/New_York',
-                    locale: 'en-US',
-                    viewport: { width: 1920, height: 1080 },
-                    args: [
-                        '--no-sandbox',
-                        '--disable-setuid-sandbox',
-                        '--disable-dev-shm-usage',
-                        '--disable-accelerated-2d-canvas',
-                        '--disable-gpu',
-                    ]
+                    preAttachMs: 45000,
+                    pageMatch: /publishers\.adsterra\.com/,
+                    extraArgs: ['--disable-accelerated-2d-canvas', '--disable-gpu'],
                 });
+                browser = rawLaunch.browser;
+                signupPage = rawLaunch.page;
+                console.log(`   ✅ 已接管注册页: ${signupPage.url()}`);
             }
 
             const openPage = () => context ? context.newPage() : browser.newPage();
             const listPages = () => context ? context.pages() : browser.pages();
 
             console.log('📖 创建新页面...');
-            const page = await openPage();
-            if (!isExternalBrowser) {
+            const page = signupPage || await openPage();
+            if (!isExternalBrowser && !signupPage) {
                 // AdsPower 是真实浏览器，有自己的指纹/UA，覆盖反而会让 Turnstile 校验失败
                 await applyStealthPatches(page);
                 await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36');
             }
 
-            // 代理认证（AdsPower 外部浏览器自己管理代理凭据，覆盖成空值反而会断网）
-            if (!isExternalBrowser) {
+            // 代理认证（裸启动的代理已在启动参数中带上；AdsPower 自己管理代理凭据）
+            if (!isExternalBrowser && !signupPage) {
                 await page.authenticate({
                     username: proxy.username,
                     password: proxy.password,
@@ -657,8 +554,13 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
             page.setDefaultTimeout(30000);
 
             // 设置视口大小
-            await page.setViewport({ width: 1920, height: 1080 });
+            if (!signupPage) {
+                await page.setViewport({ width: 1920, height: 1080 });
+            }
 
+            // 直连注册页模式跳过首页 / 弹窗 / 新标签页步骤
+            let startEarningResult = { found: false };
+            if (!directSignup) {
             // 步骤 1: 访问 https://adsterra.com
             // 使用 'load' 替代 'networkidle2'，避免因后台持续请求导致超时
             console.log('🌐 步骤 1: 访问 https://adsterra.com ...');
@@ -719,7 +621,7 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
             await sleep(2000);
 
             // 查找 START EARNING 按钮并点击
-            const startEarningResult = await page.evaluate(() => {
+            startEarningResult = await page.evaluate(() => {
                 const modalSelectors = ['.modal', '.popup', '.overlay', '[role="dialog"]', '.modal-content', '.popup-content'];
                 let modalElement = null;
                 for (const selector of modalSelectors) {
@@ -748,8 +650,17 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
             });
 
             console.log('查找 START EARNING 元素结果:', JSON.stringify(startEarningResult, null, 2));
+            } // 结束 !directSignup 分支
 
-            if (startEarningResult.found) {
+            let targetPage = null;
+            let targetUrl = null;
+
+            if (directSignup || startEarningResult.found) {
+                if (directSignup) {
+                    targetPage = page;
+                    targetUrl = page.url();
+                    console.log(`✅ 直接使用注册页: ${targetUrl}`);
+                } else {
                 // 记录点击前的所有标签页
                 const pagesBefore = await listPages();
                 console.log(`📑 点击前有 ${pagesBefore.length} 个标签页`);
@@ -777,9 +688,6 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                 console.log(`📑 点击后有 ${pagesAfter.length} 个标签页`);
 
                 // 查找新的标签页（排除 adsterra.com 主站和 cloudflare blob）
-                let targetPage = null;
-                let targetUrl = null;
-
                 for (const p of pagesAfter) {
                     const url = p.url();
                     // 检查是否是新打开的页面（不是原始首页，也不是 blob URL）
@@ -804,21 +712,24 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                         }
                     }
                 }
+                } // 结束非直连的新标签页查找
 
                 if (targetPage && targetUrl) {
-                    console.log(`\n✅ 检测到新标签页：${targetUrl}`);
+                    console.log(`\n✅ 检测到目标页面：${targetUrl}`);
 
                     try {
                         await targetPage.bringToFront();
-                        if (!isExternalBrowser) {
+                        if (!isExternalBrowser && !signupPage) {
                             await applyStealthPatches(targetPage);
                             await targetPage.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36');
                         }
-                        // 为新标签页设置代理认证（新标签不继承 page.authenticate）
-                        await targetPage.authenticate({
-                            username: proxy.username,
-                            password: proxy.password,
-                        });
+                        // 为新标签页设置代理认证（裸启动页的代理已在启动参数中带上）
+                        if (!signupPage) {
+                            await targetPage.authenticate({
+                                username: proxy.username,
+                                password: proxy.password,
+                            });
+                        }
                         await sleep(3000);
 
                         const finalTitle = await targetPage.title();
@@ -1016,7 +927,7 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                         if (cfEarly !== 'success') {
                             console.log(`💀 Cloudflare 挑战未通过 (${cfEarly})，返回重试。`);
                             await targetPage.screenshot({ path: `step5-cloudflare-${cfEarly}.png`, fullPage: true });
-                            if (!isExternalBrowser) await browser.close();
+                            if (!isExternalBrowser) await closeBrowser();
                             return { success: false, retryable: true, error: `Cloudflare 挑战未通过 (${cfEarly})` };
                         }
                         console.log('🎉 Cloudflare 挑战通过！');
@@ -1415,7 +1326,7 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                         } else {
                             console.log(`💀 Cloudflare 挑战未通过 (${cfResult})，返回重试。`);
                             await targetPage.screenshot({ path: `step10-cloudflare-${cfResult}.png`, fullPage: true });
-                            if (!isExternalBrowser) await browser.close();
+                            if (!isExternalBrowser) await closeBrowser();
                             return { success: false, retryable: true, error: `Cloudflare 挑战未通过 (${cfResult})` };
                         }
 
@@ -1565,20 +1476,89 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                                 // 步骤 13: 打开 yopmail 查看确认邮件
                                 console.log('\n📬 步骤 13: 打开 yopmail 查看确认邮件...');
 
-                                let yopmailPage;
-                                if (isExternalBrowser) {
-                                    // 与 adsterra 在同一上下文打开，借助真实浏览器通过 Cloudflare 5 秒盾
-                                    console.log('   🧭 在同一个 AdsPower 上下文打开 yopmail...');
-                                    yopmailPage = await openPage();
-                                } else {
-                                    // 关闭当前浏览器
-                                    console.log('   🔒 关闭当前浏览器...');
-                                    await browser.close();
+                                const emailPrefix = task.email.split('@')[0];
+                                console.log(`   📧 邮箱前缀: ${emailPrefix}`);
 
-                                    // 启动新浏览器，不挂代理
-                                    console.log('   🌐 启动新浏览器（无代理）...');
+                                if (!isExternalBrowser) {
+                                    console.log('   🔒 关闭当前浏览器...');
+                                    await closeBrowser();
+                                }
+
+                                // 新版 yopmail 前置了 Cloudflare Turnstile：先用未 attach CDP 的独立浏览器过盾，
+                                // 再由 puppeteer 接管读取邮件，避免 CDP 从一开始就暴露导致 300010。
+                                const yopmail = new YopmailReader();
+                                let confirmLink = null;
+                                try {
+                                    console.log('   🌐 启动 yopmail 浏览器（非 CDP 过盾）...');
+                                    await yopmail.open(emailPrefix, { headless: isLinux });
+                                    console.log('   ✅ yopmail 收件箱已就绪');
+                                    await yopmail.screenshot('step13-yopmail-inbox.png', true);
+                                    console.log('   📸 yopmail 截图: step13-yopmail-inbox.png');
+
+                                    // 步骤 14: 查找 Adsterra 确认邮件（可能延迟数分钟到达）
+                                    console.log('\n✉️  步骤 14: 查找 Adsterra 确认邮件...');
+                                    const emailHit = await yopmail.waitForMessage((text) => {
+                                        const looksLikeConfirm = /complete your registration|confirm|verify|activat/.test(text);
+                                        return looksLikeConfirm && (text.includes('adsterra') || text.includes('complete your registration'));
+                                    }, { timeoutMs: 5 * 60 * 1000, intervalMs: 15 * 1000 });
+
+                                    if (!emailHit) {
+                                        console.warn('   ⚠️  未找到 Adsterra 确认邮件');
+                                        await yopmail.screenshot('step14-no-confirm-mail.png', true);
+                                        return { success: false, retryable: false, error: '未找到确认邮件' };
+                                    }
+
+                                    console.log(`   ✅ 找到确认邮件: ${emailHit.text.slice(0, 100)}`);
+                                    await yopmail.openMessage(emailHit.index);
+                                    await sleep(3000);
+
+                                    // 步骤 15: 从邮件内容中获取 Confirm email 按钮的链接
+                                    console.log('\n🔗 步骤 15: 获取 Confirm email 链接...');
+                                    for (let retry = 0; retry < 6 && !confirmLink; retry++) {
+                                        if (retry > 0) {
+                                            await sleep(2000);
+                                            console.log(`   ⏳ 重试获取链接... (${retry}/5)`);
+                                        }
+                                        const mail = await yopmail.readMessage();
+                                        if (!mail.found) continue;
+                                        const links = mail.links || [];
+                                        const confirm = links.find(a => /confirm/i.test(a.text) && /adsterra\.com\/confirm/i.test(a.href))
+                                            || links.find(a => /adsterra\.com\/confirm/i.test(a.href));
+                                        if (confirm) {
+                                            confirmLink = { found: true, href: confirm.href, text: confirm.text, linkCount: links.length };
+                                        } else if (retry === 0) {
+                                            console.log(`   诊断: linkCount=${links.length}, body="${(mail.bodyText || '').replace(/\s+/g, ' ').slice(0, 200)}"`);
+                                        }
+                                    }
+                                    if (!confirmLink) {
+                                        await yopmail.screenshot('step15-confirm-link-not-found.png', true);
+                                    }
+                                } finally {
+                                    await yopmail.close();
+                                }
+
+                                if (!confirmLink || !confirmLink.found) {
+                                    console.warn('   ⚠️  未找到 Confirm email 链接');
+                                    return { success: false, retryable: false, error: '未找到 Confirm email 链接' };
+                                }
+
+                                console.log(`   ✅ Confirm email 链接: ${confirmLink.href}`);
+                                console.log(`   按钮文本: "${confirmLink.text}"`);
+
+                                // 步骤 16: 访问 confirm 链接
+                                console.log('\n🔗 步骤 16: 访问 confirm 链接...');
+
+                                let confirmPage;
+                                if (isExternalBrowser) {
+                                    // 与 adsterra 在同一上下文打开，复用已通过的 Cloudflare 状态
+                                    console.log('   🧭 在同一个 AdsPower 上下文打开 confirm 链接...');
+                                    confirmPage = await openPage();
+                                } else {
+                                    // 重新启动代理浏览器
+                                    console.log('   🌐 启动代理浏览器...');
                                     browser = await launch({
                                         headless: isLinux,
+                                        proxy: proxy.url,
                                         humanize: true,
                                         timezone: 'America/New_York',
                                         locale: 'en-US',
@@ -1591,350 +1571,91 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                                             '--disable-gpu',
                                         ]
                                     });
-                                    yopmailPage = await browser.newPage();
+                                    confirmPage = await browser.newPage();
                                 }
 
                                 if (!isExternalBrowser) {
-                                    await applyStealthPatches(yopmailPage);
-                                    await yopmailPage.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36');
+                                    await applyStealthPatches(confirmPage);
+                                    await confirmPage.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36');
                                 }
-                                yopmailPage.setDefaultNavigationTimeout(60000);
-                                yopmailPage.setDefaultTimeout(30000);
-                                await yopmailPage.setViewport({ width: 1920, height: 1080 });
+                                confirmPage.setDefaultNavigationTimeout(60000);
+                                confirmPage.setDefaultTimeout(30000);
+                                await confirmPage.setViewport({ width: 1920, height: 1080 });
 
-                                // 访问 yopmail
-                                console.log('   🌐 访问 https://yopmail.net/ ...');
+                                console.log(`   🌐 访问: ${confirmLink.href}`);
                                 try {
-                                    await yopmailPage.goto('https://yopmail.net/', {
+                                    await confirmPage.goto(confirmLink.href, {
                                         waitUntil: 'load',
                                         timeout: 60000
                                     });
                                 } catch (e) {
-                                    console.log('   ⚠️  页面加载超时，继续...');
+                                    console.log('   ⚠️  页面加载超时，检查当前 URL...');
                                 }
                                 await sleep(3000);
 
-                                // 先等 Cloudflare 5 秒盾自行通过，再做任何 DOM 清理；
-                                // 否则关闭广告的点击会把 Turnstile 弹窗一起关掉，导致永远过不了盾
-                                await waitForYopmailShield(yopmailPage, 60000);
-
-                                // 关闭广告弹窗（只清理明确的广告容器，盾激活时跳过）
-                                console.log('   🧹 关闭广告弹窗...');
-                                for (let attempt = 0; attempt < 3; attempt++) {
-                                    const cleaned = await dismissYopmailAds(yopmailPage);
-                                    if (!cleaned) {
-                                        await waitForYopmailShield(yopmailPage, 60000);
-                                        continue;
+                                // 等待 confirm 处理完成，自动跳转到 login 页面
+                                console.log('   ⏳ 等待 confirm 处理并跳转到 login...');
+                                let loginUrl = '';
+                                for (let i = 0; i < 30; i++) {
+                                    loginUrl = confirmPage.url();
+                                    if (loginUrl.includes('publishers.adsterra.com/login')) {
+                                        console.log(`   ✅ 已跳转到 login 页面 (${i * 2}s)`);
+                                        break;
                                     }
-                                    await sleep(500);
-                                }
-                                console.log('   ✅ 广告弹窗处理完成');
-
-                                // 提取邮箱前缀（@ 前面的部分）
-                                const emailPrefix = task.email.split('@')[0];
-                                console.log(`   📧 邮箱前缀: ${emailPrefix}`);
-
-                                // 输入邮箱前缀
-                                const inputSelectors = [
-                                    '#login',
-                                    'input[name="login"]',
-                                    'input[name="email"]',
-                                    'input[placeholder*="email" i]',
-                                    'input[placeholder*="mail" i]',
-                                    'input[placeholder*="Enter" i]',
-                                    'input[type="text"]',
-                                    'input:not([type="hidden"])',
-                                ];
-
-                                let inputFound = false;
-                                for (const sel of inputSelectors) {
-                                    try {
-                                        const inputEl = await yopmailPage.$(sel);
-                                        if (inputEl) {
-                                            await inputEl.click({ clickCount: 3 });  // 三击全选
-                                            await inputEl.type(emailPrefix, { delay: 30 });
-                                            const val = await yopmailPage.$eval(sel, e => e.value);
-                                            if (val === emailPrefix) {
-                                                console.log(`   ✅ 已输入邮箱前缀: "${val}" (selector: ${sel})`);
-                                                inputFound = true;
-
-                                                // 按 Enter 键
-                                                await yopmailPage.keyboard.press('Enter');
-                                                console.log('   ✅ 已按 Enter，进入邮箱');
-                                                await sleep(3000);
-                                                break;
-                                            }
-                                        }
-                                    } catch (_) {}
-                                }
-
-                                if (!inputFound) {
-                                    console.warn('   ⚠️  未找到邮箱输入框');
-                                    await yopmailPage.screenshot({ path: 'step13-yopmail-input-failed.png', fullPage: true });
-                                    if (!isExternalBrowser) await browser.close();
-                                    return { success: false, retryable: false, error: '未找到 yopmail 邮箱输入框' };
-                                } else {
-                                    // 进入邮箱后先等 1 分钟：Cloudflare 的 5 秒盾可能延迟出现/生效，
-                                    // 期间不点击任何东西，只观察收件箱状态
-                                    await waitForInboxReady(yopmailPage, 60000);
-
-                                    // 再次清理广告（同样跳过盾激活的状态）
-                                    await dismissYopmailAds(yopmailPage);
                                     await sleep(2000);
-
-                                    await yopmailPage.screenshot({ path: 'step13-yopmail-inbox.png', fullPage: true });
-                                    console.log('   📸 yopmail 截图: step13-yopmail-inbox.png');
-
-                                    // 步骤 14: 在邮件列表中查找 Adsterra 确认邮件并点击
-                                    // 确认邮件可能延迟数分钟到达，轮询收件箱
-                                    console.log('\n✉️  步骤 14: 查找 Adsterra 确认邮件...');
-
-                                    const EMAIL_WAIT_MS = 5 * 60 * 1000;
-                                    const EMAIL_POLL_MS = 15 * 1000;
-                                    const emailDeadline = Date.now() + EMAIL_WAIT_MS;
-                                    let emailClicked = { found: false };
-                                    let pollRound = 0;
-
-                                    while (true) {
-                                        // yopmail 邮件列表在 #ifinbox iframe 中
-                                        emailClicked = await yopmailPage.evaluate(() => {
-                                            const iframe = document.getElementById('ifinbox');
-                                            if (!iframe) return { found: false, error: 'ifinbox not found' };
-                                            try {
-                                                const doc = iframe.contentDocument || iframe.contentWindow?.document;
-                                                if (!doc) return { found: false, error: 'ifinbox doc not accessible' };
-
-                                                const items = doc.querySelectorAll('.m, .msg, .lm');
-                                                for (const item of items) {
-                                                    const text = (item.textContent || '').toLowerCase();
-                                                    const isAdsterra = text.includes('adsterra');
-                                                    const looksLikeConfirm = /complete your registration|confirm|verify|activat/.test(text);
-                                                    if (looksLikeConfirm && (isAdsterra || text.includes('complete your registration'))) {
-                                                        item.click();
-                                                        return { found: true, text: (item.textContent || '').trim().slice(0, 200) };
-                                                    }
-                                                }
-                                                return {
-                                                    found: false,
-                                                    error: 'no matching email',
-                                                    itemCount: items.length,
-                                                    subjects: Array.from(items).slice(0, 8).map(i => (i.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80)),
-                                                };
-                                            } catch (e) {
-                                                return { found: false, error: e.message };
-                                            }
-                                        });
-
-                                        if (emailClicked.found) break;
-                                        if (Date.now() >= emailDeadline) break;
-
-                                        console.log(`   ⏳ 收件箱暂无确认邮件（${emailClicked.itemCount ?? 0} 封），${EMAIL_POLL_MS / 1000}s 后重试...`);
-                                        if (emailClicked.subjects?.length) {
-                                            console.log('   当前邮件:', emailClicked.subjects.join(' | '));
-                                        }
-                                        await sleep(EMAIL_POLL_MS);
-                                        pollRound++;
-
-                                        // yopmail 页面会自行刷新收件箱；刚打开时 /inbox 会先返回 403/空箱，
-                                        // 频繁手动点刷新反而一直停在 403，所以只低频整页重载兜底
-                                        if (pollRound % 4 === 0) {
-                                            await yopmailPage.goto(`https://yopmail.net/?login=${encodeURIComponent(emailPrefix)}`, {
-                                                waitUntil: 'load',
-                                                timeout: 60000,
-                                            }).catch(() => {});
-                                            await waitForYopmailShield(yopmailPage, 60000);
-                                            await sleep(3000);
-                                        }
-                                    }
-
-                                    console.log(`   邮件查找结果: ${JSON.stringify(emailClicked)}`);
-
-                                    if (emailClicked.found) {
-                                        console.log('   ✅ 已点击确认邮件，等待内容加载...');
-                                        await sleep(5000);
-
-                                        // 步骤 15: 从邮件内容中获取 Confirm email 按钮的链接
-                                        console.log('\n🔗 步骤 15: 获取 Confirm email 链接...');
-
-                                        // 邮件内容在 #ifmail iframe 中
-                                        let confirmLink = null;
-                                        for (let retry = 0; retry < 6 && !confirmLink; retry++) {
-                                            if (retry > 0) {
-                                                await sleep(2000);
-                                                console.log(`   ⏳ 重试获取链接... (${retry}/5)`);
-                                            }
-
-                                            confirmLink = await yopmailPage.evaluate(() => {
-                                                // 优先从 #ifmail iframe 中查找
-                                                const iframe = document.getElementById('ifmail');
-                                                if (iframe) {
-                                                    try {
-                                                        const doc = iframe.contentDocument || iframe.contentWindow?.document;
-                                                        if (doc) {
-                                                            const links = doc.querySelectorAll('a');
-                                                            for (const a of links) {
-                                                                const text = (a.textContent || '').trim().toLowerCase();
-                                                                const href = a.href || '';
-                                                                if (text.includes('confirm') && href.includes('adsterra.com/confirm')) {
-                                                                    return { found: true, href, text, source: 'ifmail', linkCount: links.length };
-                                                                }
-                                                            }
-                                                            for (const a of links) {
-                                                                const href = a.href || '';
-                                                                if (href.includes('adsterra.com/confirm')) {
-                                                                    return { found: true, href, text: (a.textContent || '').trim(), source: 'ifmail', linkCount: links.length };
-                                                                }
-                                                            }
-                                                            // 诊断：打印 ifmail body 内容
-                                                            const bodyText = (doc.body?.innerText || '').slice(0, 300);
-                                                            return { found: false, iframeId: 'ifmail', bodyPreview: bodyText, linkCount: links.length };
-                                                        }
-                                                    } catch (_) {}
-                                                }
-                                                return { found: false, error: 'ifmail not accessible' };
-                                            });
-                                        }
-
-                                        if (confirmLink && confirmLink.found) {
-                                            console.log(`   ✅ Confirm email 链接: ${confirmLink.href}`);
-                                            console.log(`   按钮文本: "${confirmLink.text}"`);
-
-                                            // 步骤 16: 访问 confirm 链接
-                                            console.log('\n🔗 步骤 16: 访问 confirm 链接...');
-
-                                            let confirmPage;
-                                            if (isExternalBrowser) {
-                                                // 与 adsterra 在同一上下文打开，复用已通过的 Cloudflare 状态
-                                                console.log('   🧭 在同一个 AdsPower 上下文打开 confirm 链接...');
-                                                await yopmailPage.close().catch(() => {});
-                                                confirmPage = await openPage();
-                                            } else {
-                                                // 关闭 yopmail 浏览器
-                                                console.log('   🔒 关闭 yopmail 浏览器...');
-                                                await browser.close();
-
-                                                // 重新启动代理浏览器
-                                                console.log('   🌐 启动代理浏览器...');
-                                                browser = await launch({
-                                                    headless: isLinux,
-                                                    proxy: proxy.url,
-                                                    humanize: true,
-                                                    timezone: 'America/New_York',
-                                                    locale: 'en-US',
-                                                    viewport: { width: 1920, height: 1080 },
-                                                    args: [
-                                                        '--no-sandbox',
-                                                        '--disable-setuid-sandbox',
-                                                        '--disable-dev-shm-usage',
-                                                        '--disable-accelerated-2d-canvas',
-                                                        '--disable-gpu',
-                                                    ]
-                                                });
-                                                confirmPage = await browser.newPage();
-                                            }
-
-                                            if (!isExternalBrowser) {
-                                                await applyStealthPatches(confirmPage);
-                                                await confirmPage.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36');
-                                            }
-                                            confirmPage.setDefaultNavigationTimeout(60000);
-                                            confirmPage.setDefaultTimeout(30000);
-                                            await confirmPage.setViewport({ width: 1920, height: 1080 });
-
-                                            // 访问 confirm 链接
-                                            console.log(`   🌐 访问: ${confirmLink.href}`);
-                                            try {
-                                                await confirmPage.goto(confirmLink.href, {
-                                                    waitUntil: 'load',
-                                                    timeout: 60000
-                                                });
-                                            } catch (e) {
-                                                console.log('   ⚠️  页面加载超时，检查当前 URL...');
-                                            }
-                                            await sleep(3000);
-
-                                            // 等待 confirm 处理完成，自动跳转到 login 页面
-                                            console.log('   ⏳ 等待 confirm 处理并跳转到 login...');
-                                            let loginUrl = '';
-                                            for (let i = 0; i < 30; i++) {
-                                                loginUrl = confirmPage.url();
-                                                if (loginUrl.includes('publishers.adsterra.com/login')) {
-                                                    console.log(`   ✅ 已跳转到 login 页面 (${i * 2}s)`);
-                                                    break;
-                                                }
-                                                await sleep(2000);
-                                                if (i % 5 === 0) {
-                                                    console.log(`   ⏳ 等待中... (${i * 2}s) URL: ${loginUrl}`);
-                                                }
-                                            }
-
-                                            if (!loginUrl.includes('publishers.adsterra.com/login')) {
-                                                console.warn(`   ⚠️  未跳转到 login 页面，当前 URL: ${loginUrl}`);
-                                                await confirmPage.screenshot({ path: 'step16-confirm-result.png', fullPage: true });
-                                            } else {
-                                                // 更新 adsterra_account 状态为 CONFIRM_EMAIL_SUCCESS
-                                                console.log('\n💾 更新 adsterra_account 状态为 CONFIRM_EMAIL_SUCCESS...');
-                                                try {
-                                                    const dbConn = await mysql.createConnection(DB_CONFIG);
-                                                    await dbConn.execute(
-                                                        `UPDATE adsterra_account SET status = 'CONFIRM_EMAIL_SUCCESS' WHERE account = ?`,
-                                                        [task.email]
-                                                    );
-                                                    console.log(`   ✅ 已更新: account="${task.email}", status=CONFIRM_EMAIL_SUCCESS`);
-                                                    await dbConn.end();
-                                                } catch (e) {
-                                                    console.warn(`   ⚠️  更新失败: ${e.message}`);
-                                                }
-                                            }
-
-                                            // 步骤 16-17 完成
-                                            console.log('\n========================================\n');
-                                            console.log('✅ Sign Up 爬虫 + 邮件确认 完成！');
-                                            if (!isExternalBrowser) await browser.close();
-
-                                            const loginOpts = isExternalBrowser ? { browser, context } : {};
-                                            const loginResult = await loginCrawler(task, proxy, null, loginOpts);
-                                            if (!loginResult.success) {
-                                                console.log(`   ⚠️ 登录失败（SIGN UP 已完成，不重试）: ${loginResult.error || '未知错误'}`);
-                                                return { success: false, retryable: false, error: loginResult.error || '登录失败' };
-                                            }
-                                            return loginResult;
-                                        } else {
-                                            console.warn('   ⚠️  未找到 Confirm email 链接');
-                                            if (confirmLink) {
-                                                console.log(`   诊断: iframe linkCount=${confirmLink.linkCount}, body="${confirmLink.bodyPreview?.slice(0, 200)}"`);
-                                            }
-                                            await yopmailPage.screenshot({ path: 'step15-confirm-link-not-found.png', fullPage: true });
-                                            if (!isExternalBrowser) await browser.close();
-                                            return { success: false, retryable: false, error: '未找到 Confirm email 链接' };
-                                        }
-                                    } else {
-                                        console.warn('   ⚠️  未找到 Adsterra 确认邮件');
-
-                                        // yopmail 流程未完成，关闭浏览器并返回
-                                        console.log('\n========================================\n');
-                                        console.log('⚠️  未找到确认邮件');
-                                        if (!isExternalBrowser) await browser.close();
-                                        return { success: false, retryable: false, error: '未找到确认邮件' };
+                                    if (i % 5 === 0) {
+                                        console.log(`   ⏳ 等待中... (${i * 2}s) URL: ${loginUrl}`);
                                     }
                                 }
+
+                                if (!loginUrl.includes('publishers.adsterra.com/login')) {
+                                    console.warn(`   ⚠️  未跳转到 login 页面，当前 URL: ${loginUrl}`);
+                                    await confirmPage.screenshot({ path: 'step16-confirm-result.png', fullPage: true });
+                                } else {
+                                    // 更新 adsterra_account 状态为 CONFIRM_EMAIL_SUCCESS
+                                    console.log('\n💾 更新 adsterra_account 状态为 CONFIRM_EMAIL_SUCCESS...');
+                                    try {
+                                        const dbConn = await mysql.createConnection(DB_CONFIG);
+                                        await dbConn.execute(
+                                            `UPDATE adsterra_account SET status = 'CONFIRM_EMAIL_SUCCESS' WHERE account = ?`,
+                                            [task.email]
+                                        );
+                                        console.log(`   ✅ 已更新: account="${task.email}", status=CONFIRM_EMAIL_SUCCESS`);
+                                        await dbConn.end();
+                                    } catch (e) {
+                                        console.warn(`   ⚠️  更新失败: ${e.message}`);
+                                    }
+                                }
+
+                                // 步骤 16-17 完成
+                                console.log('\n========================================\n');
+                                console.log('✅ Sign Up 爬虫 + 邮件确认 完成！');
+                                if (!isExternalBrowser) await closeBrowser();
+
+                                const loginOpts = isExternalBrowser ? { browser, context } : {};
+                                const loginResult = await loginCrawler(task, proxy, null, loginOpts);
+                                if (!loginResult.success) {
+                                    console.log(`   ⚠️ 登录失败（SIGN UP 已完成，不重试）: ${loginResult.error || '未知错误'}`);
+                                    return { success: false, retryable: false, error: loginResult.error || '登录失败' };
+                                }
+                                return loginResult;
                             } else {
                                 console.log('   ⚠️  等待超时，未检测到确认邮件页面');
                                 console.log(`   最终 URL: ${emailPageInfo?.url}`);
                                 console.log(`   最终标题: "${emailPageInfo?.title}"`);
                                 await targetPage.screenshot({ path: 'step12-timeout.png', fullPage: true });
                                 console.log('   📸 超时截图: step12-timeout.png');
-                                if (!isExternalBrowser) await browser.close();
+                                if (!isExternalBrowser) await closeBrowser();
                                 // 注册已提交且写了 adsterra_account 记录，重试会产生重复账号
                                 return { success: false, retryable: false, error: '未检测到确认邮件页面（注册提交后超时）' };
                             }
                         } else if (signupBtnInfo.found && signupBtnInfo.disabled) {
                             console.log('   ⚠️  SIGN UP 按钮存在但处于禁用状态，无法提交');
-                            if (!isExternalBrowser) await browser.close();
+                            if (!isExternalBrowser) await closeBrowser();
                             return { success: false, retryable: true, error: 'SIGN UP 按钮处于禁用状态' };
                         } else {
                             console.log('   ⚠️  未找到 SIGN UP 按钮');
-                            if (!isExternalBrowser) await browser.close();
+                            if (!isExternalBrowser) await closeBrowser();
                             return { success: false, retryable: true, error: '未找到 SIGN UP 按钮' };
                         }
 
@@ -1963,15 +1684,13 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                         console.log('\n========================================\n');
                         console.log('✅ Sign Up 爬虫执行完成！');
                         console.log(`🔗 最终页面地址：${targetUrl}`);
-                        if (!isExternalBrowser) await browser.close();
+                        if (!isExternalBrowser) await closeBrowser();
                         return { success: true };
 
                     } catch (e) {
-                        console.log('⚠️ 获取新标签页详情失败:', e.message);
-                        // 如果 SIGN UP 已经点击，错误向上传播
-                        if (signupClicked) {
-                            throw e;
-                        }
+                        console.log('⚠️ 目标页面流程异常:', e.message);
+                        // 交给外层 catch：SIGN UP 前失败会重试，SIGN UP 后失败不重试
+                        throw e;
                     }
                 } else {
                     console.log('⚠️ 未找到符合条件的目标页面');
@@ -1989,18 +1708,15 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
             console.log('\n========================================\n');
             console.log('✅ Sign Up 爬虫执行完成！');
             console.log(`🔗 最终页面地址：${finalUrl}`);
-            if (!isExternalBrowser) await browser.close();
+            if (!isExternalBrowser) await closeBrowser();
             return { success: true };
 
         } catch (error) {
             console.error('❌ 发生错误:', error.message);
 
             // 清理浏览器
-            if (browser) {
-                if (!isExternalBrowser && browser) {
-                try { await browser.close(); } catch (_) {}
-                browser = null;
-            }
+            if (!isExternalBrowser) {
+                await closeBrowser();
             }
 
             if (!signupClicked) {
@@ -2018,6 +1734,10 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
                 return { success: false, retryable: false, error: error.message };
             }
         } finally {
+            if (rawLaunch) {
+                try { await rawLaunch.close(); } catch (_) {}
+                rawLaunch = null;
+            }
             if (context) {
                 await context.close().catch(() => {});
                 context = null;

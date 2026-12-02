@@ -1,4 +1,5 @@
 import { launch } from 'cloakbrowser/puppeteer';
+import { fetchVerificationCode } from './shared/yopmail.js';
 import os from 'os';
 import mysql from 'mysql2/promise';
 import { DB_CONFIG } from './shared/db.js';
@@ -9,7 +10,6 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const isLinux = os.platform() === 'linux';
 
 const PAYOUT_URL = 'https://beta.publishers.adsterra.com/payout-information';
-const YOPMAIL_URL = 'https://yopmail.net/';
 
 /**
  * UPDATE_USDT_ADDRESS 爬虫
@@ -232,129 +232,7 @@ async function findButtonByText(page, text) {
 
 async function getVerificationCode(browser, task) {
     console.log('   📬 打开 yopmail 获取验证码...');
-
-    const yopmailPage = await browser.newPage();
-    try {
-        yopmailPage.setDefaultNavigationTimeout(60000);
-        yopmailPage.setDefaultTimeout(30000);
-        await yopmailPage.setViewport({ width: 1920, height: 1080 });
-
-        console.log('   🌐 访问 yopmail.net...');
-        await yopmailPage.goto(YOPMAIL_URL, { waitUntil: 'load', timeout: 60000 }).catch(() => {});
-        await sleep(3000);
-
-        console.log('   🧹 关闭广告弹窗...');
-        try {
-            for (let i = 0; i < 5; i++) {
-                try {
-                    await yopmailPage.evaluate(() => {
-                        ['[aria-label="Close"]', '[aria-label="close"]', '.close', '.dismiss',
-                         'div[class*="overlay" i]', 'div[class*="popup" i]', 'div[class*="ad" i]', 'ins.adsbygoogle']
-                            .forEach(sel => {
-                                document.querySelectorAll(sel).forEach(el => {
-                                    try { el.click(); } catch (_) {}
-                                    try { el.remove(); } catch (_) {}
-                                });
-                            });
-                    });
-                } catch (_) {}
-                await sleep(500);
-            }
-        } catch (_) {}
-
-        const emailPrefix = task.email.split('@')[0];
-        console.log(`   📧 邮箱前缀: ${emailPrefix}`);
-        const inputSelectors = ['#login', 'input[name="login"]', 'input[type="text"]', 'input:not([type="hidden"])'];
-
-        let inputFound = false;
-        for (const sel of inputSelectors) {
-            try {
-                const inputEl = await yopmailPage.$(sel);
-                if (inputEl) {
-                    await inputEl.click({ clickCount: 3 });
-                    await inputEl.type(emailPrefix, { delay: 30 });
-                    const val = await yopmailPage.$eval(sel, e => e.value);
-                    if (val === emailPrefix) {
-                        console.log(`   ✅ 已输入邮箱前缀: "${val}"`);
-                        await yopmailPage.keyboard.press('Enter');
-                        inputFound = true;
-                        break;
-                    }
-                }
-            } catch (_) {}
-        }
-
-        if (!inputFound) {
-            console.log('   ⚠️ 未找到 yopmail 输入框');
-            return null;
-        }
-
-        await sleep(5000);
-
-        console.log('   ✉️ 查找验证码邮件...');
-        const emailClicked = await yopmailPage.evaluate(() => {
-            const iframe = document.getElementById('ifinbox');
-            if (!iframe) return { found: false, error: 'ifinbox not found' };
-            try {
-                const doc = iframe.contentDocument || iframe.contentWindow?.document;
-                if (!doc) return { found: false, error: 'doc not accessible' };
-                const items = doc.querySelectorAll('.m, .msg, .lm, [class*="message" i], div[onclick]');
-                const priorityKeywords = ['verification', 'security code', 'payout', 'confirm'];
-                for (const kw of priorityKeywords) {
-                    for (const item of items) {
-                        if ((item.textContent || '').toLowerCase().includes(kw)) {
-                            item.click();
-                            return { found: true, keyword: kw, text: (item.textContent || '').trim().slice(0, 150) };
-                        }
-                    }
-                }
-                return { found: false, error: 'no matching email', itemCount: items.length };
-            } catch (e) {
-                return { found: false, error: e.message };
-            }
-        });
-
-        console.log(`   邮件查找: ${JSON.stringify(emailClicked)}`);
-        if (!emailClicked.found) {
-            console.log('   ⚠️ 未找到验证码邮件');
-            return null;
-        }
-
-        await sleep(5000);
-
-        console.log('   🔍 提取验证码...');
-        const code = await yopmailPage.evaluate(() => {
-            const iframe = document.getElementById('ifmail');
-            const getText = (doc) => {
-                const bodyText = doc.body?.innerText || '';
-                const patterns = [
-                    /verification\s*code[:\s]*([\da-f]{6,8})/i,
-                    /security\s*code[:\s]*([\da-f]{6,8})/i,
-                    /code[:\s]*([\da-f]{6,8})/i,
-                    /your\s+code[:\s]*([\da-f]{6,8})/i,
-                    /code\s+is[:\s]*([\da-f]{6,8})/i,
-                ];
-                for (const p of patterns) {
-                    const match = bodyText.match(p);
-                    if (match) return match[1];
-                }
-                return null;
-            };
-            if (iframe) {
-                try {
-                    const doc = iframe.contentDocument || iframe.contentWindow?.document;
-                    if (doc) return getText(doc);
-                } catch (_) {}
-            }
-            return getText(document);
-        });
-
-        console.log(`   验证码: ${code || '未找到'}`);
-        return code;
-
-    } finally {
-        await yopmailPage.close().catch(() => {});
-    }
+    return fetchVerificationCode(task.email.split('@')[0], { headless: isLinux });
 }
 
 async function enterVerificationCode(page, code) {

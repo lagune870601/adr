@@ -1,7 +1,7 @@
-import { launch } from 'cloakbrowser/puppeteer';
 import os from 'os';
 import mysql from 'mysql2/promise';
 import { DB_CONFIG } from './shared/db.js';
+import { launchUnattachedAndAttach } from './shared/browser-launch.js';
 import {
     sleep,
     applyStealthPatches,
@@ -574,6 +574,19 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
         }
 
         let browser;
+        let rawLaunch = null; // 裸启动句柄（非外部浏览器）
+
+        // 统一关闭：裸启动场景下走 rawLaunch.close，确保杀掉 Chrome 进程树并清理临时 profile
+        const closeBrowser = async () => {
+            if (useExternal) return;
+            if (rawLaunch) {
+                try { await rawLaunch.close(); } catch (_) {}
+                rawLaunch = null;
+            } else if (browser) {
+                try { await browser.close(); } catch (_) {}
+            }
+            browser = null;
+        };
 
         try {
             const platform = os.platform();
@@ -584,33 +597,31 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
                 browser = externalBrowser;
                 console.log('✅ 使用外部浏览器上下文');
             } else {
-                // 启动 CloakBrowser
-                browser = await launch({
+                // 两阶段启动：先裸启动让 Cloudflare Turnstile 以真实浏览器身份完成，
+                // 之后再 attach CDP，避免登录页从一开始就被判定为自动化。
+                console.log('🚀 裸启动 CloakBrowser 并打开登录页（45s 后接管）...');
+                rawLaunch = await launchUnattachedAndAttach({
+                    url: 'https://beta.publishers.adsterra.com/login',
+                    proxyUrl: proxy.url,
                     headless: isLinux,
-                    proxy: proxy.url,
-                    humanize: true,
-                    timezone: 'America/New_York',
-                    locale: 'en-US',
-                    viewport: { width: 1920, height: 1080 },
-                    args: [
-                        '--no-sandbox',
-                        '--disable-setuid-sandbox',
-                        '--disable-dev-shm-usage',
-                        '--disable-accelerated-2d-canvas',
-                        '--disable-gpu',
-                    ]
+                    preAttachMs: 45000,
+                    pageMatch: /publishers\.adsterra\.com/,
+                    extraArgs: ['--disable-accelerated-2d-canvas', '--disable-gpu'],
                 });
+                browser = rawLaunch.browser;
+                console.log(`   ✅ 已接管登录页: ${rawLaunch.page.url()}`);
             }
 
             console.log('📖 创建新页面...');
-            const page = useExternal ? await context.newPage() : await browser.newPage();
-            if (!useExternal) {
+            const page = rawLaunch ? rawLaunch.page : (useExternal ? await context.newPage() : await browser.newPage());
+            if (!useExternal && !rawLaunch) {
+                // AdsPower 是真实浏览器，有自己的指纹/UA，覆盖反而会让 Turnstile 校验失败
                 await applyStealthPatches(page);
                 await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36');
             }
 
-            // 代理认证（AdsPower 外部浏览器自己管理代理凭据，覆盖成空值反而会断网）
-            if (!useExternal) {
+            // 代理认证（裸启动页的代理已在启动参数中带上；AdsPower 自己管理代理凭据）
+            if (!useExternal && !rawLaunch) {
                 await page.authenticate({
                     username: proxy.username,
                     password: proxy.password,
@@ -621,7 +632,24 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
             page.setDefaultNavigationTimeout(60000);
             page.setDefaultTimeout(30000);
 
-            await page.setViewport({ width: 1920, height: 1080 });
+            if (!rawLaunch) {
+                await page.setViewport({ width: 1920, height: 1080 });
+            }
+
+            // 直连登录页模式跳过首页 / 下拉菜单 / 新标签页步骤
+            let publisherPage = null;
+            let loginFormReady = false;
+            if (rawLaunch) {
+                publisherPage = page;
+                await publisherPage.bringToFront();
+                // 登录页是较慢的 SPA：接管时往往还是空壳，需等表单渲染出来。
+                // 登录页的内联 Turnstile 在提交时才填充 token，因此表单出现即视为过盾。
+                console.log('   ⏳ 等待登录表单渲染...');
+                loginFormReady = await publisherPage.waitForSelector('input#text-field-login, input[name="login"]', { timeout: 90000 })
+                    .then(() => true)
+                    .catch(() => { console.log('   ⚠️  等待登录表单超时，回退到 Cloudflare 检测...'); return false; });
+                if (loginFormReady) console.log('   ✅ 登录表单已渲染');
+            } else {
 
             // ==================== 步骤 1: 访问 https://adsterra.com ====================
             console.log('\n🌐 步骤 1: 访问 https://adsterra.com ...');
@@ -655,7 +683,6 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
             await sleep(5000);
 
             // 在所有页面中查找 publisher 登录页（比直接取最后一个页面更健壮）
-            let publisherPage = null;
             for (let attempt = 0; attempt < 6; attempt++) {
                 const allPages = useExternal ? await context.pages() : await browser.pages();
                 for (const p of allPages) {
@@ -702,17 +729,20 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
             await publisherPage.setViewport({ width: 1920, height: 1080 });
             await publisherPage.bringToFront();
             await sleep(30000);
+            } // 结束非裸启动分支
 
             // ==================== 步骤 4: 等待 Cloudflare 挑战完成（登录页） ====================
             console.log('\n🛡️  步骤 4: 等待 Cloudflare 挑战完成...');
-            const cfBeforeForm = await waitForCloudflareChallenge(publisherPage, 90000);
+            const cfBeforeForm = loginFormReady
+                ? 'success'
+                : await waitForCloudflareChallenge(publisherPage, 90000);
 
             if (cfBeforeForm === 'success') {
                 console.log('🎉 Cloudflare 挑战成功！登录表单已加载。');
             } else {
                 console.log(`💀 Cloudflare 挑战未通过 (${cfBeforeForm})，返回重试。`);
                 await publisherPage.screenshot({ path: `step4-cloudflare-${cfBeforeForm}.png`, fullPage: true });
-                if (!useExternal) await browser.close();
+                if (!useExternal) await closeBrowser();
                 return { success: false, retryable: true, error: `Cloudflare 挑战未通过 (${cfBeforeForm})` };
             }
 
@@ -805,15 +835,14 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
             if (loginIp) console.log(`🌐 登录 IP: ${loginIp}`);
             console.log('========================================\n');
 
-            if (!useExternal) await browser.close();
+            if (!useExternal) await closeBrowser();
             return { success: loginSuccess, url: finalUrl, loginIp };
 
         } catch (error) {
             console.error('❌ 发生错误:', error.message);
 
-            if (browser && !useExternal) {
-                try { await browser.close(); } catch (_) {}
-                browser = null;
+            if (!useExternal) {
+                await closeBrowser();
             }
 
             if (attempt < MAX_RETRIES - 1) {
@@ -823,6 +852,11 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
 
             console.error('❌ 重试次数已用完');
             return { success: false, retryable: true, error: error.message };
+        } finally {
+            if (rawLaunch) {
+                try { await rawLaunch.close(); } catch (_) {}
+                rawLaunch = null;
+            }
         }
     }
 
