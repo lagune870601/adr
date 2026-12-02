@@ -515,12 +515,12 @@ export async function signupCrawler(task, proxy, existingBrowser = null) {
 
                 // 两阶段启动：先裸启动让 Cloudflare Turnstile 以真实浏览器身份完成，
                 // 之后再 attach CDP，避免注册页从一开始就被判定为自动化。
-                console.log('🚀 裸启动 CloakBrowser 并打开注册页（45s 后接管）...');
+                console.log('🚀 裸启动 CloakBrowser 并打开注册页（120s 后接管）...');
                 rawLaunch = await launchUnattachedAndAttach({
                     url: 'https://beta.publishers.adsterra.com/signup/',
                     proxyUrl: proxy.url,
                     headless: isLinux,
-                    preAttachMs: 45000,
+                    preAttachMs: 120000,
                     pageMatch: /publishers\.adsterra\.com/,
                     extraArgs: ['--disable-accelerated-2d-canvas', '--disable-gpu'],
                 });
