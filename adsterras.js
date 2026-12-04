@@ -17,8 +17,8 @@
  * 访问前先用轻量 IP 接口确认出口 IP：若本次进程已使用过则更换端点重试；
  * 达到尝试上限仍找不到未使用过的出口 IP 时，跳过本轮访问。
  *
- * 代理来源：US 走 NovProxy 白名单接口；JP/KR 走 NovProxy 带账号端点
- * （用户名内嵌 region，每次新连接轮换出口 IP），因为白名单接口的 JP/KR 节点不可用。
+ * 代理来源：三个班都走 NovProxy 带账号端点（用户名内嵌 region，每次新连接轮换出口 IP）；
+ * 白名单接口的缓存列表逻辑保留为备用路径，当前不参与调度。
  */
 
 import { launch } from 'cloakbrowser/puppeteer';
@@ -54,13 +54,13 @@ const PROXY_API_URL = (region) =>
     `https://white.novproxy.com/white/api?region=${encodeURIComponent(region)}` +
     '&num=1000&time=1&format=1&type=txt';
 const PROXY_LIST_REFRESH_MS = 30 * 60 * 1000;
-// NovProxy 带账号端点：用户名内嵌 region，可稳定拿到 JP/KR 且每次新连接轮换出口 IP。
-// 白名单接口（PROXY_API_URL）的 JP/KR 区域当前指向不可用节点，故 JP/KR 改走该端点。
+// NovProxy 带账号端点：用户名内嵌 region，US/JP/KR 均走这里，每次新连接轮换出口 IP。
+// 白名单接口（PROXY_API_URL + 缓存列表）保留为备用路径，当前不参与调度。
 const AUTH_PROXY_HOST = process.env.NOVPROXY_AUTH_HOST || 'us.novproxy.io';
 const AUTH_PROXY_PORT = parsePositiveInt(process.env.NOVPROXY_AUTH_PORT, 1000);
 const AUTH_PROXY_USER = process.env.NOVPROXY_AUTH_USER || '7nah19794';
 const AUTH_PROXY_PASS = process.env.NOVPROXY_AUTH_PASS || 'e44sjgeu';
-const AUTH_PROXY_REGIONS = new Set(['JP', 'KR']);
+const AUTH_PROXY_REGIONS = new Set(['US', 'JP', 'KR']);
 const AUTH_PROBE_ATTEMPTS = 10;
 const AUTH_RETRY_DELAY_MS = 1000;
 // 端点碰撞后冷却：等它的出口 IP 轮换（time=1 约 1 分钟）
@@ -559,8 +559,8 @@ async function closeCandidate(c) {
 
 /**
  * 在尝试上限内找到一个出口 IP 未被本进程使用过的上下文。
- * JP/KR 走带账号端点（每次新连接轮换出口 IP）；
- * US 走白名单端点列表，并行的候选会保留第一个命中者，其余关闭，碰撞端点冷却后重试。
+ * US/JP/KR 走带账号端点（每次新连接轮换出口 IP）；
+ * 白名单端点列表为备用路径，并行的候选会保留第一个命中者，其余关闭。
  * 找不到则返回 null（调用方跳过本轮）。
  */
 async function acquireUniqueProxy(browser, shift) {
@@ -931,13 +931,22 @@ async function run() {
         : '关闭（每条链接连续访问，忽略日均计划）'}`);
     console.log(`⏱️  点击延迟: ${CLICK_DELAY_MIN_MS / 1000}-${CLICK_DELAY_MAX_MS / 1000} 秒 | ` +
         `点击后停留: ${params.afterClickSec.toFixed(0)} 秒 | 点击率: 100%`);
+    const authShifts = shifts.filter(s => s.proxyMode === 'auth');
+    const listShifts = shifts.filter(s => s.proxyMode !== 'auth');
+
     console.log(`🌍 出口策略: 每轮全新浏览器（独立 seed）+ 隐私上下文 + 出口 IP 去重`);
     console.log(`🖥️  模式: ${params.headless ? '无头' : '有窗口'} | 并发上限: ${slotPool.limit} 个浏览器`);
-    console.log(`📡 代理来源: US 白名单 API（每 ${PROXY_LIST_REFRESH_MS / 60000} 分钟刷新）；` +
-        `JP/KR 认证端点 ${AUTH_PROXY_HOST}:${AUTH_PROXY_PORT}（每次连接轮换 IP）`);
+    const proxySources = [];
+    if (authShifts.length) {
+        proxySources.push(`认证端点 ${AUTH_PROXY_HOST}:${AUTH_PROXY_PORT}` +
+            `（region=${authShifts.map(s => s.region).join('/')}，每次连接轮换 IP）`);
+    }
+    if (listShifts.length) {
+        proxySources.push(`白名单 API（region=${listShifts.map(s => s.region).join('/')}，` +
+            `每 ${PROXY_LIST_REFRESH_MS / 60000} 分钟刷新）`);
+    }
+    console.log(`📡 代理来源: ${proxySources.join('；')}`);
     console.log(`🔥 预热: 各链接访问时刻前 ${PREWARM_LEAD_MS / 1000} 秒启动浏览器\n`);
-
-    const listShifts = shifts.filter(s => s.proxyMode !== 'auth');
     const init = await Promise.allSettled(listShifts.map(s => ensureProxyList(s.region, true)));
     init.forEach((r, i) => {
         if (r.status === 'rejected') {
