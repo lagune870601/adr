@@ -1,265 +1,266 @@
 import { launch } from 'cloakbrowser/puppeteer';
-import os from 'os';
 import mysql from 'mysql2/promise';
+import { DB_CONFIG } from './shared/db.js';
 import { createProxy } from './shared/proxy-utils.js';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-const isLinux = os.platform() === 'linux';
 
 // ==================== 配置常量 ====================
 
-const DB_CONFIG = {
-    host: '166.0.19.103',
-    port: 13307,
-    user: 'root',
-    password: 'root',
-    database: 'ad',
-};
-
-const DEFAULT_ACCOUNT = 'ruth_reynolds_2r@spam.aleh.de';
-
-const TARGET_URL = 'https://beta.publishers.adsterra.com/websites';
-const LOGIN_URL = 'https://beta.publishers.adsterra.com/login';
-
-// ==================== 命令行参数解析 ====================
-
-function parseArgs() {
-    const args = process.argv.slice(2);
-    const params = { account: DEFAULT_ACCOUNT };
-
-    for (const arg of args) {
-        if (arg.startsWith('--account=')) {
-            params.account = arg.slice('--account='.length);
-        }
-    }
-
-    return params;
-}
+// 写死要打开的账号（对应 account_info.account）
+const ACCOUNT = 'quail-m5hg8@mtb.smacad.com';
 
 // ==================== Cookie 格式转换 ====================
 
 /**
- * 将 Chrome 扩展格式的 cookie 数组转换为 Puppeteer setCookie 格式
+ * Chrome 扩展格式的 cookie 数组 → Puppeteer setCookie 格式
  *
- * Chrome 扩展格式包含 hostOnly / storeId / expirationDate / session 等字段，
- * Puppeteer 需要: name, value, domain, path, expires, httpOnly, secure, sameSite
+ * session cookie 不设置 expires，由 Puppeteer 按会话 cookie 写入。
  */
 function convertCookies(rawCookies) {
-    return rawCookies
-        .filter(c => {
-            // 过滤掉 session cookie（没有过期时间），Puppeteer 设置它们会报错
-            if (c.session === true) {
-                return false;
-            }
-            return true;
-        })
-        .map(c => {
-            const cookie = {
-                name: c.name,
-                value: c.value,
-                domain: c.domain,
-                path: c.path || '/',
-                httpOnly: c.httpOnly || false,
-                secure: c.secure || false,
-            };
+    const sameSiteMapping = {
+        no_restriction: 'None',
+        lax: 'Lax',
+        strict: 'Strict',
+        unspecified: 'Lax',
+    };
 
-            // expirationDate 是 Unix 时间戳（秒），Puppeteer 的 expires 也是 Unix 秒
-            if (c.expirationDate) {
-                cookie.expires = c.expirationDate;
-            }
+    return rawCookies.map(c => {
+        const cookie = {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path || '/',
+            httpOnly: c.httpOnly || false,
+            secure: c.secure || false,
+        };
 
-            // sameSite: 映射 Chrome 扩展值 → Puppeteer 枚举值
-            if (c.sameSite) {
-                const mapping = {
-                    'no_restriction': 'None',
-                    'lax': 'Lax',
-                    'strict': 'Strict',
-                    'unspecified': 'Lax',  // 默认用 Lax
-                };
-                cookie.sameSite = mapping[c.sameSite] || 'Lax';
-            }
+        if (c.expirationDate) {
+            cookie.expires = c.expirationDate;
+        }
 
-            return cookie;
-        });
+        if (c.sameSite) {
+            cookie.sameSite = sameSiteMapping[c.sameSite] || 'Lax';
+        }
+
+        return cookie;
+    });
 }
 
 // ==================== 数据库查询 ====================
 
-async function getAccountCookies(account) {
+async function getAccountInfo(account) {
     console.log(`🔍 查询账号: ${account}`);
     const connection = await mysql.createConnection(DB_CONFIG);
 
     try {
         const [rows] = await connection.execute(
-            'SELECT account, cookie FROM adsterra_account WHERE account = ?',
+            `SELECT account, need_proxy, start_page, target_page, cookie, localstorage
+             FROM account_info
+             WHERE account = ? AND is_delete = 0
+             LIMIT 1`,
             [account]
         );
 
         if (rows.length === 0) {
-            console.warn(`⚠️  未找到账号 "${account}" 的记录`);
-            return null;
+            throw new Error(`未找到账号 "${account}" 的记录`);
         }
 
         const record = rows[0];
-        console.log(`✅ 找到账号: ${record.account}`);
-
         const rawCookies = typeof record.cookie === 'string'
-            ? JSON.parse(record.cookie)
-            : record.cookie;
+            ? JSON.parse(record.cookie || '[]')
+            : (record.cookie || []);
+        const rawLocalStorage = typeof record.localstorage === 'string'
+            ? JSON.parse(record.localstorage || '{}')
+            : (record.localstorage || {});
 
-        console.log(`🍪 原始 cookie 数量: ${rawCookies.length}`);
+        console.log(`✅ 找到账号: ${record.account}`);
+        console.log(`   need_proxy: ${record.need_proxy}`);
+        console.log(`   start_page: ${record.start_page}`);
+        console.log(`   target_page: ${record.target_page}`);
+        console.log(`   cookie 数量: ${rawCookies.length}`);
+        console.log(`   localStorage 条目: ${Object.keys(rawLocalStorage).length}`);
 
-        const cookies = convertCookies(rawCookies);
-        console.log(`🍪 转换后 cookie 数量: ${cookies.length}`);
-
-        return cookies;
+        return {
+            account: record.account,
+            needProxy: Number(record.need_proxy) === 1,
+            startPage: record.start_page,
+            targetPage: record.target_page,
+            cookies: convertCookies(rawCookies),
+            localStorage: rawLocalStorage,
+        };
     } finally {
         await connection.end();
     }
 }
 
+// ==================== localStorage 序列化 ====================
+
+/**
+ * 取出每个条目的 value.data，序列化为字符串：
+ * data 是字符串则原样写入，其他类型 JSON.stringify。
+ * data 为 undefined 的条目跳过。
+ */
+function buildLocalStorageItems(rawLocalStorage) {
+    const items = [];
+    let skipped = 0;
+
+    for (const [key, entry] of Object.entries(rawLocalStorage)) {
+        const data = entry && typeof entry === 'object' ? entry.data : entry;
+        if (data === undefined) {
+            skipped++;
+            continue;
+        }
+        items.push({
+            key,
+            value: typeof data === 'string' ? data : JSON.stringify(data),
+        });
+    }
+
+    if (skipped > 0) {
+        console.warn(`⚠️  ${skipped} 个 localStorage 条目缺少 data，已跳过`);
+    }
+
+    return items;
+}
+
 // ==================== 主流程 ====================
 
-async function accountCrawler() {
-    const params = parseArgs();
-    console.log('🚀 启动 CloakBrowser (Account 爬虫)...');
-    console.log(`👤 目标账号: ${params.account}\n`);
+let browser;
+let proxyManager;
 
-    let browser;
-    let proxyManager;
+async function navigate(page, url, label) {
+    console.log(`   🌐 打开 ${label}: ${url}`);
+    try {
+        await page.goto(url, { waitUntil: 'load', timeout: 120000 });
+    } catch (e) {
+        console.log(`   ⚠️  ${label} 加载超时，当前 URL: ${page.url()}`);
+    }
+    await sleep(2000);
+}
+
+async function openAccount() {
+    console.log('🚀 启动 CloakBrowser (通用账号)...');
+    console.log(`👤 目标账号: ${ACCOUNT}\n`);
 
     try {
-        // 步骤 1: 查询数据库获取 cookies
-        console.log('📦 步骤 1: 从数据库获取 cookies...');
-        const cookies = await getAccountCookies(params.account);
+        // 步骤 1: 查询数据库
+        console.log('📦 步骤 1: 读取 account_info...');
+        const info = await getAccountInfo(ACCOUNT);
 
-        if (!cookies || cookies.length === 0) {
-            console.warn('⚠️  没有可用的 cookies，将尝试无 cookie 访问');
+        if (!info.startPage || !info.targetPage) {
+            throw new Error('account_info 缺少 start_page 或 target_page');
         }
 
-        // 步骤 2: 获取代理
-        const platform = os.platform();
-        console.log(`\n🖥️  当前平台: ${platform} (${isLinux ? '无头模式' : '窗口模式'})`);
+        // 步骤 2: 按需开启代理
+        let proxy = null;
+        if (info.needProxy) {
+            console.log('\n🔌 步骤 2: need_proxy=1，获取代理...');
+            ({ proxy, manager: proxyManager } = await createProxy({ country: 'US', protocol: 'http' }));
+            console.log(`   📡 代理地址: ${proxy.host}:${proxy.port}`);
+        } else {
+            console.log('\n🔌 步骤 2: need_proxy=0，不使用代理');
+        }
 
-        console.log('🔌 步骤 2: 获取代理...');
-        const { proxy, manager: proxyManager } = await createProxy({ country: 'US', protocol: 'http' });
-        console.log(`   📡 代理地址: ${proxy.host}:${proxy.port}`);
-        console.log(`   👤 代理账号: ${proxy.username}:${proxy.url}`);
-
-        // 步骤 3: 启动 CloakBrowser
+        // 步骤 3: 启动浏览器（固定有头）
         console.log('\n🌐 步骤 3: 启动 CloakBrowser...');
         browser = await launch({
-            headless: isLinux,
-            proxy: proxy.url,
+            headless: false,
+            ...(proxy ? { proxy: proxy.url } : {}),
             humanize: true,
             timezone: 'America/New_York',
             locale: 'en-US',
-viewport: { width: 1360, height: 768 },
+            viewport: { width: 1366, height: 768 },
             args: [
                 '--no-sandbox',
                 '--disable-setuid-sandbox',
                 '--disable-dev-shm-usage',
                 '--disable-accelerated-2d-canvas',
                 '--disable-gpu',
-            ]
+            ],
         });
 
-        console.log('📖 创建新页面...');
         const page = await browser.newPage();
 
-        // 代理认证
-        await page.authenticate({
-            username: proxy.username,
-            password: proxy.password,
-        });
-        console.log('   ✅ 代理认证已设置');
+        if (proxy) {
+            await page.authenticate({
+                username: proxy.username,
+                password: proxy.password,
+            });
+            console.log('   ✅ 代理认证已设置');
+        }
 
-        // 设置默认超时
         page.setDefaultNavigationTimeout(60000);
         page.setDefaultTimeout(30000);
-
-        // 设置视口大小
         await page.setViewport({ width: 1366, height: 768 });
 
-        // 步骤 4: 访问 login 页面建立 domain
-        console.log(`\n🌐 步骤 4: 访问 ${LOGIN_URL} 建立 domain...`);
-        try {
-            await page.goto(LOGIN_URL, {
-                waitUntil: 'load',
-                timeout: 120000
-            });
-        } catch (e) {
-            console.log('⚠️  页面加载超时，检查当前页面状态...');
-            const currentUrl = page.url();
-            console.log(`   当前 URL: ${currentUrl}`);
-        }
+        // 步骤 4: 打开 start_page
+        console.log('\n🌐 步骤 4: 打开 start_page...');
+        await navigate(page, info.startPage, 'start_page');
 
-        await sleep(3000);
-        console.log('✅ Domain 已建立');
-
-        // 步骤 5: 设置 cookies
-        if (cookies && cookies.length > 0) {
-            console.log(`\n🍪 步骤 5: 设置 ${cookies.length} 个 cookies...`);
-            await page.setCookie(...cookies);
-            console.log('✅ Cookies 设置完成');
+        // 步骤 5: 写入 cookies
+        console.log(`\n🍪 步骤 5: 写入 ${info.cookies.length} 个 cookies...`);
+        if (info.cookies.length > 0) {
+            await page.setCookie(...info.cookies);
+            console.log('   ✅ Cookies 写入完成');
         } else {
-            console.log('\n🍪 步骤 5: 跳过（无可用 cookies）');
+            console.log('   🍪 无 cookie，跳过');
         }
 
-        // 步骤 6: 访问目标页面
-        console.log(`\n🌐 步骤 6: 访问 ${TARGET_URL} ...`);
-        try {
-            await page.goto(TARGET_URL, {
-                waitUntil: 'load',
-                timeout: 120000
-            });
-        } catch (e) {
-            console.log('⚠️  页面加载超时，检查当前页面状态...');
-            const currentUrl = page.url();
-            console.log(`   当前 URL: ${currentUrl}`);
+        // 步骤 6: 写入 localStorage
+        const items = buildLocalStorageItems(info.localStorage);
+        console.log(`\n💾 步骤 6: 写入 ${items.length} 条 localStorage...`);
+        if (items.length > 0) {
+            const applied = await page.evaluate((entries) => {
+                for (const { key, value } of entries) {
+                    localStorage.setItem(key, value);
+                }
+                return localStorage.length;
+            }, items);
+            console.log(`   ✅ localStorage 写入完成，当前条目数: ${applied}`);
+        } else {
+            console.log('   💾 无 localStorage 数据，跳过');
         }
 
-        await sleep(3000);
-        console.log('✅ 页面加载完成！');
+        // 步骤 7: 打开 target_page
+        console.log('\n🌐 步骤 7: 打开 target_page...');
+        await navigate(page, info.targetPage, 'target_page');
 
-        // 步骤 7: 打印页面信息
         const title = await page.title();
         const finalUrl = page.url();
         console.log('\n📄 页面信息:');
         console.log(`   标题: ${title}`);
         console.log(`   URL: ${finalUrl}`);
 
-        console.log('\n========================================\n');
-        console.log('✅ Account 爬虫执行完成！');
-        console.log(`🔗 最终页面地址：${finalUrl}`);
-        console.log('\n🕐 浏览器保持打开状态，按 Ctrl+C 退出...');
-
-        // 保持进程运行
+        console.log('\n✅ 账号页面已打开，等待手动操作（Ctrl+C 退出）...');
         await new Promise(() => {});
 
     } catch (error) {
-        console.error('❌ 发生错误:', error.message);
-        console.error(error.stack);
-
-        if (browser) {
-            await browser.close();
-        }
-        if (proxyManager) {
-            proxyManager.destroy();
-        }
-
+        console.error('\n❌ 发生错误:', error.message);
+        if (error.stack) console.error(error.stack);
+        await cleanup();
         process.exit(1);
     }
 }
 
-// 处理进程退出
+async function cleanup() {
+    if (browser) {
+        await browser.close().catch(() => {});
+        browser = null;
+    }
+    if (proxyManager) {
+        proxyManager.destroy();
+        proxyManager = null;
+    }
+}
+
 process.on('SIGINT', async () => {
     console.log('\n👋 正在关闭浏览器...');
+    await cleanup();
     process.exit(0);
 });
 
-// 启动爬虫
-accountCrawler().catch((error) => {
+openAccount().catch((error) => {
     console.error('❌ 未捕获的错误:', error);
     process.exit(1);
 });

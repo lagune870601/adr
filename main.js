@@ -5,7 +5,7 @@ import { signupAdzCrawler } from './signup_adz.js';
 import mysql from 'mysql2/promise';
 import { DB_CONFIG } from './shared/db.js';
 import { loginCrawler } from './login.js';
-// import { accountCrawler } from './open-account.js';
+// import { accountCrawler } from './open-adsterra-account.js';
 import { payoutCrawler } from './payout.js';
 import { createApiTokenCrawler } from './create-api-token.js';
 import { createLinkCrawler } from './create-link.js';

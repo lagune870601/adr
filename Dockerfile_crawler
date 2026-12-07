@@ -26,7 +26,7 @@ COPY shared/     ./shared/
 COPY lib/        ./lib/
 COPY proxy.js    ./
 COPY signup.js   ./
-COPY open-account.js ./
+COPY open-account.js open-adsterra-account.js ./
 COPY login.js ./
 COPY create-api-token.js ./
 COPY change-name.js ./
