@@ -1,0 +1,35 @@
+# ============================================================
+# mybid 单容器版 Docker Image（all-in-one）
+# 基础镜像: cloakhq/cloakbrowser（含 CloakBrowser/Chromium + Xvfb）
+# 内置: ip-allocator + bootstrap dummy 服务 + mitmdump(botAnti3.py) + mybid.js
+# 入口: entrypoint.single.sh（内部通过 prefix.sh 统一输出前缀）
+#
+# 构建（在仓库根目录执行）:
+#   docker build -f Dockerfile_mybid_single -t mybid-bot-single:latest .
+# ============================================================
+
+FROM cloakhq/cloakbrowser:latest
+
+LABEL description="mybid visitor with local mitmproxy and bundled ip-allocator"
+LABEL maintainer="dev"
+
+ENV NODE_ENV=production
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm install --omit=dev
+
+RUN pip3 install --no-cache-dir --upgrade pip \
+ && pip3 install --no-cache-dir mitmproxy requests
+
+COPY botAnti3.py mybid.js ./
+COPY mybid-docker/entrypoint.single.sh mybid-docker/prefix.sh ./
+COPY shared/ ./shared/
+COPY ip-allocator/index.js ./ip-allocator/index.js
+RUN chmod +x entrypoint.single.sh prefix.sh
+
+EXPOSE 18008 18010
+STOPSIGNAL SIGTERM
+
+CMD ["/app/entrypoint.single.sh"]
