@@ -21,7 +21,7 @@ import { getTask, updateTaskStatus, incrementRetryCount } from './shared/db.js';
 
 const ADSPOWER_API = 'http://127.0.0.1:50325';
 const ADSPOWER_API_KEY = 'a433b8a9ac1750d335388e902e907fde00a393b729dd7727';
-const ADSPOWER_PROFILE_ID = 'k1jdy3vm'; // 固定环境，常驻复用
+const ADSPOWER_PROFILE_ID = 'k1jgj89x'; // 固定环境，常驻复用
 
 // 固定代理配置（SOCKS5）
 const FIXED_PROXY_HOST = '104.233.202.50';
