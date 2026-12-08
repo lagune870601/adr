@@ -15,7 +15,7 @@
 import puppeteer from 'puppeteer-core';
 import { signupCrawler } from './signup.js';
 import { loginCrawler } from './login.js';
-import { getTask, updateTaskStatus, incrementRetryCount } from './shared/db.js';
+import { getTask, updateTaskStatus, retryTaskLater } from './shared/db.js';
 
 // ==================== 配置 ====================
 
@@ -563,7 +563,7 @@ async function executeTask(task) {
             await updateTaskStatus(task.id, 'completed');
         } else if (result.retryable) {
             console.log(`🔄 任务需重试: ${result.error}`);
-            await incrementRetryCount(task.id);
+            await retryTaskLater(task.id);
             await updateTaskStatus(task.id, 'retry');
         } else {
             console.log(`❌ 任务失败: ${result.error}`);

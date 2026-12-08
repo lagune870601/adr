@@ -99,18 +99,28 @@ export async function updateTaskStatus(taskId, status) {
     });
 }
 
+// 失败重试时把 scheduled_time 后推 6~10 分钟，避开 Adsterra 登录「5 分钟内 1 次」限流
+const RETRY_DELAY_BASE_MS = 6 * 60 * 1000;
+const RETRY_DELAY_JITTER_MS = 4 * 60 * 1000;
+
 /**
- * 递增 crawler_task 的 retry_count
+ * 递增 retry_count 并把 scheduled_time 后推，避免任务被立即重新拉起
  */
-export async function incrementRetryCount(taskId) {
+export async function retryTaskLater(taskId) {
+    const delayMs = RETRY_DELAY_BASE_MS + Math.floor(Math.random() * (RETRY_DELAY_JITTER_MS + 1));
+    // 与 getTask 的 nowPt 保持同一时区/格式口径（US Eastern Time）
+    const nextAt = new Date(Date.now() + delayMs)
+        .toLocaleString('sv-SE', { timeZone: 'America/New_York' })
+        .replace(' ', 'T').substring(0, 19);
+
     await withDbRetry(async () => {
         const connection = await mysql.createConnection(DB_CONFIG);
         try {
             await connection.execute(
-                'UPDATE crawler_task SET retry_count = retry_count + 1, last_retry_time = NOW() WHERE id = ?',
-                [taskId]
+                'UPDATE crawler_task SET retry_count = retry_count + 1, last_retry_time = NOW(), scheduled_time = ? WHERE id = ?',
+                [nextAt, taskId]
             );
-            console.log(`   💾 retry_count +1 (task id=${taskId})`);
+            console.log(`   💾 retry_count +1, scheduled_time 推后 ${Math.round(delayMs / 60000)} 分钟 → ${nextAt} (task id=${taskId})`);
         } finally {
             await connection.end().catch(() => {});
         }
