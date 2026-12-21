@@ -303,6 +303,34 @@ function setupRequestHandler(page, socialHost, targetHosts, targetUrl) {
     });
 }
 
+/**
+ * 监听主 frame 导航响应：出现 HTTP 403 即打印该目标链接被禁止访问。
+ * 监听持续到页面/上下文关闭，覆盖点击后的整段访问（含点击后停留）；
+ * 每次 403 都打印，不去重。不影响 ROUND_SUMMARY 与调度。
+ */
+function watchForbiddenNavigation(page, entryUrl, shiftTag, linkNo) {
+    page.on('response', (res) => {
+        try {
+            if (!res || res.status() !== 403) return;
+
+            const req = res.request();
+            if (!req || !req.isNavigationRequest()) return;
+
+            let frame = null;
+            try {
+                frame = typeof res.frame === 'function' ? res.frame() : req.frame();
+            } catch {
+                frame = null;
+            }
+            if (frame !== page.mainFrame()) return;
+
+            tslog(`   ❌ [${shiftTag}] 链接 #${linkNo} 被禁止访问: ${entryUrl}`);
+        } catch {
+            // 页面已关闭或请求/帧信息不可读时忽略
+        }
+    });
+}
+
 // ==================== 点击目标链接 ====================
 
 async function clickTargetLink(page) {
@@ -734,6 +762,9 @@ async function visitWithSlot(state, shift, slot, params) {
         setupRequestHandler(page, socialHost, shift.targetHosts, entry.url);
 
         await page.goto(socialUrl, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+
+        // 点击前开始监听主 frame 403，持续到上下文关闭
+        watchForbiddenNavigation(page, entry.url, t, linkNo);
 
         const clicked = await clickTargetLink(page);
 
