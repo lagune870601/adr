@@ -262,9 +262,11 @@ function buildHtml(targetUrl) {
  * 同域名的其余请求（如 favicon.ico）一律中止；
  * 本班目标链接域名（含子域名）的请求全部放行（经该上下文的代理）；
  * 其余域名一律中止。
+ * 返回 { aborted }，用于统计本次访问中被中止的导航请求数。
  */
-function setupRequestHandler(page, socialHost, targetHosts, targetUrl) {
+function setupRequestHandler(page, socialHost, targetHosts, targetUrl, shiftTag, linkNo) {
     const html = buildHtml(targetUrl);
+    const stats = { aborted: 0 };
     let served = false;
 
     page.setRequestInterception(true).catch(() => {});
@@ -297,10 +299,13 @@ function setupRequestHandler(page, socialHost, targetHosts, targetUrl) {
             return;
         }
         if (req.isNavigationRequest()) {
-            tslog(`   🚫 已中止导航: ${req.url()}`);
+            stats.aborted++;
+            tslog(`   🚫 [${shiftTag}] 链接 #${linkNo} 已中止导航: ${req.url()}`);
         }
         req.abort().catch(() => {});
     });
+
+    return stats;
 }
 
 /**
@@ -759,7 +764,8 @@ async function visitWithSlot(state, shift, slot, params) {
         page.setDefaultNavigationTimeout(NAV_TIMEOUT_MS);
         page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
 
-        setupRequestHandler(page, socialHost, shift.targetHosts, entry.url);
+        const navStats = setupRequestHandler(
+            page, socialHost, shift.targetHosts, entry.url, t, linkNo);
 
         await page.goto(socialUrl, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
 
@@ -776,7 +782,7 @@ async function visitWithSlot(state, shift, slot, params) {
         tslog(`✅ [${t}] 链接 #${linkNo} 本次访问结束`);
         console.log(`ROUND_SUMMARY shift=${shift.name} link=${linkNo} url=${entry.url} social=${socialUrl} ` +
             `proxy=${key} ip=${ip} seed=${slot.seed} fp=${fpInfo.fp} gl=${fpInfo.gl} ` +
-            `click=${clicked ? 1 : 0}`);
+            `click=${clicked ? 1 : 0} aborted=${navStats.aborted}`);
     } catch (e) {
         tslog(`❌ [${t}] 链接 #${linkNo} 访问异常: ${e.message}`);
     } finally {
