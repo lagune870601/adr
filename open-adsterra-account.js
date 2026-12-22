@@ -16,7 +16,7 @@ const DB_CONFIG = {
     database: 'ad',
 };
 
-const DEFAULT_ACCOUNT = 'ruth_reynolds_2r@spam.aleh.de';
+const DEFAULT_ACCOUNT = 'trisha_butler@bibi.biz.st';
 
 const TARGET_URL = 'https://beta.publishers.adsterra.com/websites';
 const LOGIN_URL = 'https://beta.publishers.adsterra.com/login';
