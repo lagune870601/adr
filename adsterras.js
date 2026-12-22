@@ -1,23 +1,26 @@
 /**
- * adsterras.js — 三班（美国 / 日本 / 韩国）随机访问社媒入口，返回本地空页面并点击目标链接
+ * adsterras.js — 四班（美国 / 日本 / 韩国 / 澳大利亚）随机访问社媒入口，返回本地空页面并点击目标链接
  *
  * 用法:
  *   node adsterras.js [--urls=./visit-links.json] [--social=./social-urls.json]
  *     [--social-jp=./social-urls-jp.json] [--social-kr=./social-urls-kr.json]
+ *     [--social-au=./social-urls-au.json]
  *     [--visits-per-day-us=150] [--visits-per-day-jp=150] [--visits-per-day-kr=150]
+ *     [--visits-per-day-au=150]
  *     [--max-concurrency=4] [--after-click-sec=2] [--headless]
  *
- * 链接文件为 {"us": [...], "jp": [...], "kr": [...]} 分组，各班各跑各的链接、互不交叉：
+ * 链接文件为 {"us": [...], "jp": [...], "kr": [...], "au": [...]} 分组，各班各跑各的链接、互不交叉：
  * 美国班使用美国代理 + America/New_York + 美国作息权重；
  * 日本班使用日本代理 + Asia/Tokyo + 日本作息权重；
- * 韩国班使用韩国代理 + Asia/Seoul + 韩国作息权重。
+ * 韩国班使用韩国代理 + Asia/Seoul + 韩国作息权重；
+ * 澳大利亚班使用澳大利亚代理 + Australia/Sydney + 澳大利亚作息权重。
  * 每条链接一个独立异步循环：日访问量服从泊松分布，按本地作息加权，
  * 到点各自启动全新浏览器（随机 --fingerprint seed），全局并发上限默认 4。
  * 每轮访问用全新浏览器进程 + 独立隐私上下文 + 上下文级 SOCKS5 代理；
  * 访问前先用轻量 IP 接口确认出口 IP：若本次进程已使用过则更换端点重试；
  * 达到尝试上限仍找不到未使用过的出口 IP 时，跳过本轮访问。
  *
- * 代理来源：三个班都走 NovProxy 带账号端点（用户名内嵌 region，每次新连接轮换出口 IP）；
+ * 代理来源：四个班都走 NovProxy 带账号端点（用户名内嵌 region，每次新连接轮换出口 IP）；
  * 白名单接口的缓存列表逻辑保留为备用路径，当前不参与调度。
  */
 
@@ -29,8 +32,8 @@ import { fetchNovProxyList } from './shared/proxy-utils.js';
 import { matchesHost } from './shared/target-pac.js';
 import {
     tzDayKey, nextDay, buildDayEvents,
-    US_HOURLY_WEIGHTS, JP_HOURLY_WEIGHTS, KR_HOURLY_WEIGHTS,
-    JP_TZ, KR_TZ,
+    US_HOURLY_WEIGHTS, JP_HOURLY_WEIGHTS, KR_HOURLY_WEIGHTS, AU_HOURLY_WEIGHTS,
+    JP_TZ, KR_TZ, AU_TZ,
 } from './shared/visit-schedule.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -54,13 +57,13 @@ const PROXY_API_URL = (region) =>
     `https://white.novproxy.com/white/api?region=${encodeURIComponent(region)}` +
     '&num=1000&time=1&format=1&type=txt';
 const PROXY_LIST_REFRESH_MS = 30 * 60 * 1000;
-// NovProxy 带账号端点：用户名内嵌 region，US/JP/KR 均走这里，每次新连接轮换出口 IP。
+// NovProxy 带账号端点：用户名内嵌 region，US/JP/KR/AU 均走这里，每次新连接轮换出口 IP。
 // 白名单接口（PROXY_API_URL + 缓存列表）保留为备用路径，当前不参与调度。
 const AUTH_PROXY_HOST = process.env.NOVPROXY_AUTH_HOST || 'us.novproxy.io';
 const AUTH_PROXY_PORT = parsePositiveInt(process.env.NOVPROXY_AUTH_PORT, 1000);
 const AUTH_PROXY_USER = process.env.NOVPROXY_AUTH_USER || '7nah19794';
 const AUTH_PROXY_PASS = process.env.NOVPROXY_AUTH_PASS || 'e44sjgeu';
-const AUTH_PROXY_REGIONS = new Set(['US', 'JP', 'KR']);
+const AUTH_PROXY_REGIONS = new Set(['US', 'JP', 'KR', 'AU']);
 const AUTH_PROBE_ATTEMPTS = 10;
 const AUTH_RETRY_DELAY_MS = 1000;
 // 端点碰撞后冷却：等它的出口 IP 轮换（time=1 约 1 分钟）
@@ -110,12 +113,15 @@ function parseArgs() {
         socialFile: path.join(__dirname, 'social-urls.json'),
         socialJpFile: path.join(__dirname, 'social-urls-jp.json'),
         socialKrFile: path.join(__dirname, 'social-urls-kr.json'),
+        socialAuFile: path.join(__dirname, 'social-urls-au.json'),
         afterClickSec: parseNonNegativeFloat(process.env.AFTER_CLICK_SEC, AFTER_CLICK_SEC),
         visitsPerDayUs: parsePositiveInt(process.env.VISITS_PER_DAY_US,
             parsePositiveInt(envVisits, VISITS_PER_DAY)),
         visitsPerDayJp: parsePositiveInt(process.env.VISITS_PER_DAY_JP,
             parsePositiveInt(envVisits, VISITS_PER_DAY)),
         visitsPerDayKr: parsePositiveInt(process.env.VISITS_PER_DAY_KR,
+            parsePositiveInt(envVisits, VISITS_PER_DAY)),
+        visitsPerDayAu: parsePositiveInt(process.env.VISITS_PER_DAY_AU,
             parsePositiveInt(envVisits, VISITS_PER_DAY)),
         maxConcurrency: parsePositiveInt(process.env.MAX_CONCURRENCY, MAX_CONCURRENCY),
         headless: isLinux,
@@ -130,6 +136,8 @@ function parseArgs() {
             params.socialJpFile = arg.slice('--social-jp='.length);
         } else if (arg.startsWith('--social-kr=')) {
             params.socialKrFile = arg.slice('--social-kr='.length);
+        } else if (arg.startsWith('--social-au=')) {
+            params.socialAuFile = arg.slice('--social-au='.length);
         } else if (arg.startsWith('--after-click-sec=')) {
             const v = parseFloat(arg.slice('--after-click-sec='.length));
             if (Number.isFinite(v) && v >= 0) params.afterClickSec = v;
@@ -142,12 +150,16 @@ function parseArgs() {
         } else if (arg.startsWith('--visits-per-day-kr=')) {
             const v = parseInt(arg.slice('--visits-per-day-kr='.length), 10);
             if (Number.isInteger(v) && v > 0) params.visitsPerDayKr = v;
+        } else if (arg.startsWith('--visits-per-day-au=')) {
+            const v = parseInt(arg.slice('--visits-per-day-au='.length), 10);
+            if (Number.isInteger(v) && v > 0) params.visitsPerDayAu = v;
         } else if (arg.startsWith('--visits-per-day=')) {
             const v = parseInt(arg.slice('--visits-per-day='.length), 10);
             if (Number.isInteger(v) && v > 0) {
                 params.visitsPerDayUs = v;
                 params.visitsPerDayJp = v;
                 params.visitsPerDayKr = v;
+                params.visitsPerDayAu = v;
             }
         } else if (arg.startsWith('--max-concurrency=')) {
             const v = parseInt(arg.slice('--max-concurrency='.length), 10);
@@ -199,7 +211,7 @@ function loadUrlList(file, label) {
     return validateUrlArray(arr, label);
 }
 
-/** 读取 {"us":[...], "jp":[...], "kr":[...]} 分组；旧版纯数组按 us 处理 */
+/** 读取 {"us":[...], "jp":[...], "kr":[...], "au":[...]} 分组；旧版纯数组按 us 处理 */
 function loadUrlGroups(file) {
     if (!fs.existsSync(file)) {
         throw new Error(`目标链接文件不存在: ${file}`);
@@ -213,15 +225,16 @@ function loadUrlGroups(file) {
 
     if (Array.isArray(data)) {
         console.log(`⚠️  目标链接文件为旧版数组格式，按 us 处理: ${file}`);
-        return { us: validateUrlArray(data, '目标链接(us)'), jp: [], kr: [] };
+        return { us: validateUrlArray(data, '目标链接(us)'), jp: [], kr: [], au: [] };
     }
     if (!data || typeof data !== 'object') {
-        throw new Error(`目标链接文件必须是 {"us":[...],"jp":[...],"kr":[...]} 或数组: ${file}`);
+        throw new Error(`目标链接文件必须是 {"us":[...],"jp":[...],"kr":[...],"au":[...]} 或数组: ${file}`);
     }
     return {
         us: data.us === undefined ? [] : validateUrlArray(data.us, '目标链接(us)'),
         jp: data.jp === undefined ? [] : validateUrlArray(data.jp, '目标链接(jp)'),
         kr: data.kr === undefined ? [] : validateUrlArray(data.kr, '目标链接(kr)'),
+        au: data.au === undefined ? [] : validateUrlArray(data.au, '目标链接(au)'),
     };
 }
 
@@ -592,7 +605,7 @@ async function closeCandidate(c) {
 
 /**
  * 在尝试上限内找到一个出口 IP 未被本进程使用过的上下文。
- * US/JP/KR 走带账号端点（每次新连接轮换出口 IP）；
+ * US/JP/KR/AU 走带账号端点（每次新连接轮换出口 IP）；
  * 白名单端点列表为备用路径，并行的候选会保留第一个命中者，其余关闭。
  * 找不到则返回 null（调用方跳过本轮）。
  */
@@ -922,6 +935,9 @@ async function run() {
     const socialsKr = groups.kr.length > 0
         ? loadUrlList(params.socialKrFile, '社媒入口(KR)')
         : [];
+    const socialsAu = groups.au.length > 0
+        ? loadUrlList(params.socialAuFile, '社媒入口(AU)')
+        : [];
 
     headlessFlag = params.headless;
     slotPool.limit = params.maxConcurrency;
@@ -946,6 +962,14 @@ async function run() {
             KR_HOURLY_WEIGHTS, groups.kr, socialsKr, params.visitsPerDayKr,
         ));
     }
+    if (groups.au.length === 0) {
+        console.log('⚠️  澳大利亚班链接为空（visit-links.json 的 au 数组），跳过澳大利亚班');
+    } else {
+        shifts.push(makeShift(
+            'au', 'AU', AU_TZ, 'en-AU',
+            AU_HOURLY_WEIGHTS, groups.au, socialsAu, params.visitsPerDayAu,
+        ));
+    }
 
     console.log(`🚀 启动 CloakBrowser (adsterras ${shifts.length} 班社媒点击访问器)...`);
     for (const s of shifts) {
@@ -962,6 +986,9 @@ async function run() {
     }
     if (groups.kr.length > 0) {
         console.log(`📋 社媒入口(KR): ${socialsKr.length} 条 | 文件: ${params.socialKrFile}`);
+    }
+    if (groups.au.length > 0) {
+        console.log(`📋 社媒入口(AU): ${socialsAu.length} 条 | 文件: ${params.socialAuFile}`);
     }
     console.log(`🔀 访问计划: ${SCHEDULE_ENABLED
         ? '开启（每条链接按本班本地作息独立排程）'

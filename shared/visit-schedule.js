@@ -13,6 +13,7 @@
 export const ET_TZ = 'America/New_York';
 export const JP_TZ = 'Asia/Tokyo';
 export const KR_TZ = 'Asia/Seoul';
+export const AU_TZ = 'Australia/Sydney';
 
 // 24 个小时的未归一化权重：凌晨 0-5 点合计约 5%，晚间 18-21 点每小时最高
 export const US_HOURLY_WEIGHTS = [
@@ -47,6 +48,17 @@ export const KR_HOURLY_WEIGHTS = [
     3.8, 4.2, 4.0, 4.2, 4.4, 4.5, 4.6, 4.8, // 10-17
     5.4, 5.8, 6.4, 6.8,                     // 18-21
     7.2, 5.5,                               // 22-23
+];
+
+// 澳大利亚本地作息（悉尼/墨尔本时区）：凌晨 0-5 点最低，早间 7-9 点回升，
+// 白天平稳，晚间 18-21 点为高峰
+export const AU_HOURLY_WEIGHTS = [
+    1.5, 1.0, 0.7, 0.5, 0.4, 0.5,           // 0-5
+    1.0,                                    // 6
+    2.8, 3.8, 4.0,                          // 7-9
+    4.2, 4.4, 4.5, 4.6, 4.8, 5.0, 5.2, 5.4, // 10-17
+    6.0, 6.4, 6.8, 6.6,                     // 18-21
+    5.0, 3.0,                               // 22-23
 ];
 
 const fmtCache = new Map();
