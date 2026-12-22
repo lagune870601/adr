@@ -2,7 +2,7 @@ import os from 'os';
 import mysql from 'mysql2/promise';
 import { DB_CONFIG } from './shared/db.js';
 import { launchUnattachedAndAttach } from './shared/browser-launch.js';
-import { YopmailReader, extractVerificationCode } from './shared/yopmail.js';
+import { YopmailPageReader, extractVerificationCode } from './shared/yopmail.js';
 import {
     sleep,
     applyStealthPatches,
@@ -417,23 +417,39 @@ async function handleTwoFaLogin(page, emailPrefix) {
     console.log('\n🔐 登录要求邮箱验证码（2FA），从 yopmail 获取...');
     await page.screenshot({ path: 'step6-2fa-code-page.png', fullPage: false });
 
-    const reader = new YopmailReader();
+    // 在当前登录浏览器里新开标签页读 yopmail：
+    // AdsPower 环境走同一个代理出口，且不会触发 yopmail 的 Turnstile。
+    let mailPage;
+    try {
+        mailPage = await page.browser().newPage();
+        mailPage.setDefaultNavigationTimeout(60000);
+        mailPage.setDefaultTimeout(30000);
+    } catch (e) {
+        console.log(`   ⚠️  无法打开 yopmail 标签页: ${e.message}`);
+        return false;
+    }
+
+    const reader = new YopmailPageReader(mailPage, { ownsPage: true });
     const triedMessages = new Set();
     const usedCodes = new Set();
     try {
-        await reader.open(emailPrefix, { headless: isLinux });
-        console.log(`   ✅ yopmail 收件箱就绪: ${reader.page.url()}`);
+        await reader.open(emailPrefix);
+        console.log(`   ✅ yopmail 收件箱就绪: ${mailPage.url()}`);
 
-        const deadline = Date.now() + 240000;
+        const deadline = Date.now() + 180000;
+        let lastCount = -1;
         while (Date.now() < deadline) {
             const messages = await reader.listMessages();
             const hits = messages.filter(m => /adsterra/i.test(m.text) && /verification\s*code/i.test(m.text));
-            console.log(`   📬 收件箱 ${messages.length} 封，验证码邮件 ${hits.length} 封`);
+            if (messages.length !== lastCount) {
+                console.log(`   📬 收件箱 ${messages.length} 封，验证码邮件 ${hits.length} 封`);
+                lastCount = messages.length;
+            }
 
-            let attempted = false;
             for (const m of hits) {
-                if (triedMessages.has(m.text)) continue;
-                triedMessages.add(m.text);
+                const key = m.id || `${m.index}|${m.text}`;
+                if (triedMessages.has(key)) continue;
+                triedMessages.add(key);
 
                 await reader.openMessage(m.index);
                 const mail = await reader.readMessage();
@@ -448,17 +464,24 @@ async function handleTwoFaLogin(page, emailPrefix) {
                 console.log(`   🔢 尝试验证码 ${code}（${m.text.slice(0, 60)}）`);
                 await enterTwoFaCode(page, code);
                 const outcome = await waitTwoFaOutcome(page);
-                if (outcome === 'success') {
-                    console.log('   ✅ 验证码通过，登录成功');
-                    return true;
+                if (outcome === 'success' || outcome === 'left-code-page') {
+                    // 验证码页消失后等 SPA 跳到已登录路由（控制台等）
+                    for (let i = 0; i < 15 && !isLoggedInUrl(page.url()); i++) {
+                        await sleep(1000);
+                    }
+                    if (isLoggedInUrl(page.url())) {
+                        console.log('   ✅ 验证码通过，登录成功');
+                        return true;
+                    }
+                    console.log(`   ⚠️  验证码已提交但未跳转到控制台（当前 ${page.url()}）`);
+                    return false;
                 }
                 console.log(`   ⚠️  验证码未通过 (${outcome})，等待新验证码...`);
-                attempted = true;
-                break;
+                break; // 每轮只试一封，避免连续错误提交
             }
 
             await reader.refresh({ waitMs: 3000 });
-            if (!attempted) await sleep(7000);
+            await sleep(2000);
         }
         console.log('   ⚠️  等待验证码超时');
         return false;
@@ -509,10 +532,19 @@ async function submitLoginForm(page) {
         }
     });
 
-    // 2. 等待 Turnstile token 生成（最多 40s）
+    // 2. 等待 Turnstile 完成（最多 90s）
+    // 隐藏 input 不一定被填充，更可靠的信号是 LOG IN 按钮从 disabled 变为可用；
+    // 经代理时 Turnstile 常需 40~70s，原来的 40s 会过早放弃。
     console.log('   ⏳ 等待 Turnstile 挑战完成...');
+    const isLoginButtonEnabled = () => page.evaluate(() => {
+        const btn = Array.from(document.querySelectorAll('button'))
+            .find(b => /^\s*log\s*in\s*$/i.test((b.textContent || '').trim()));
+        return !!(btn && !btn.disabled);
+    }).catch(() => false);
+
     let tokenGenerated = false;
-    for (let i = 0; i < 20; i++) {
+    let buttonEnabled = false;
+    for (let i = 0; i < 45; i++) {
         await sleep(2000);
 
         // 检查 URL 是否已跳转
@@ -531,9 +563,10 @@ async function submitLoginForm(page) {
             const input = document.querySelector('input[name="cloudflareCaptchaToken"]');
             return input && input.value ? input.value : null;
         });
+        buttonEnabled = await isLoginButtonEnabled();
 
-        if (tokenGenerated) {
-            console.log(`   ✅ Turnstile token 已生成`);
+        if (tokenGenerated || buttonEnabled) {
+            console.log(`   ✅ Turnstile 已通过（token=${tokenGenerated ? '有' : '无'}，按钮=${buttonEnabled ? '可用' : '禁用'}）`);
             break;
         }
 
@@ -573,60 +606,54 @@ async function submitLoginForm(page) {
             }
         }
 
-        // 每 5 轮打印状态
-        if (i % 5 === 0) {
+        // 每 10 轮打印状态（20s）
+        if (i % 10 === 0) {
             const status = await page.evaluate(() => {
                 const tokenInput = document.querySelector('input[name="cloudflareCaptchaToken"]');
                 const containers = document.querySelectorAll('.cf-turnstile, #cf-turnstile, [data-cf-turnstile]');
+                const body = (document.body?.innerText || '').replace(/\s+/g, ' ');
                 return {
                     token: tokenInput ? (tokenInput.value ? 'exists' : 'empty') : 'no_input',
                     containers: containers.length,
                     hasTurnstile: typeof turnstile !== 'undefined',
+                    success: /success!?\s*cloudflare|验证成功|success!/i.test(body),
                 };
             });
-            console.log(`   ⏳ 等待中... token=${status.token} containers=${status.containers} turnstile=${status.hasTurnstile}`);
+            console.log(`   ⏳ 等待中... token=${status.token} containers=${status.containers} turnstile=${status.hasTurnstile} success=${status.success}`);
         }
     }
 
-    // 3. Token 已生成或超时 → 提交表单
-    if (tokenGenerated) {
+    // 3. 按钮可用（或 token 已生成）→ 提交表单；否则也尝试点击一次由页面自行校验
+    if (tokenGenerated || buttonEnabled) {
         console.log('   🔑 提交表单...');
-        await page.evaluate(() => {
-            // 先点击按钮（触发事件处理）
-            const buttons = document.querySelectorAll('button');
-            for (const btn of buttons) {
-                const text = (btn.textContent || '').trim().toLowerCase();
-                const type = btn.getAttribute('type') || '';
-                if (type === 'submit' && text === 'log in') {
-                    btn.click();
-                    return;
-                }
-            }
-            // 降级：直接提交表单
-            const form = document.querySelector('form');
-            if (form) form.submit();
-        });
     } else {
-        console.log('   ⚠️  Turnstile 超时，尝试直接提交表单...');
-        await page.evaluate(() => {
-            // 点击登录按钮
-            const buttons = document.querySelectorAll('button');
-            for (const btn of buttons) {
-                const text = (btn.textContent || '').trim().toLowerCase();
-                if (text === 'log in') {
-                    btn.click();
-                    return;
-                }
-            }
-            // 降级：直接提交表单
-            const form = document.querySelector('form');
-            if (form) form.submit();
-        });
+        console.log('   ⚠️  Turnstile 90s 内未就绪，仍尝试提交表单...');
+    }
+    const submitResult = await page.evaluate(() => {
+        const btn = Array.from(document.querySelectorAll('button'))
+            .find(b => /^\s*log\s*in\s*$/i.test((b.textContent || '').trim()));
+        if (btn) {
+            btn.click();
+            return { clicked: true, disabled: btn.disabled };
+        }
+        const form = document.querySelector('form');
+        if (form) {
+            form.submit();
+            return { clicked: true, form: true };
+        }
+        return { clicked: false };
+    });
+    if (!submitResult.clicked) {
+        console.log('   ⚠️  未找到 LOG IN 按钮或表单，无法提交');
+        return false;
+    }
+    if (submitResult.disabled) {
+        console.log('   ⚠️  LOG IN 按钮仍处于禁用状态，点击可能不会提交');
     }
 
-    // 4. 等待页面跳转
+    // 4. 等待页面跳转（最多 60s，2FA 页面可能稍慢出现）
     console.log('   ⏳ 等待页面跳转...');
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 30; i++) {
         await sleep(2000);
         const curUrl = page.url();
         if (isLoggedInUrl(curUrl)) {
@@ -790,85 +817,40 @@ export async function loginCrawler(task, proxy, _cookies = null, opts = {}) {
                     .catch(() => { console.log('   ⚠️  等待登录表单超时，回退到 Cloudflare 检测...'); return false; });
                 if (loginFormReady) console.log('   ✅ 登录表单已渲染');
             } else {
-
-            // ==================== 步骤 1: 访问 https://adsterra.com ====================
-            console.log('\n🌐 步骤 1: 访问 https://adsterra.com ...');
-            try {
-                await page.goto('https://adsterra.com', {
-                    waitUntil: 'load',
-                    timeout: 120000
-                });
-            } catch (e) {
-                console.log('⚠️  页面加载超时，检查当前页面状态...');
-                const currentUrl = page.url();
-                if (!currentUrl.includes('adsterra.com')) {
-                    throw new Error(`页面未能加载到 adsterra.com，当前 URL: ${currentUrl}`);
-                }
-                console.log('ℹ️  页面已部分加载，继续执行...');
-            }
-
-            // 等待页面渲染稳定
-            await sleep(6000);
-
-            const title = await page.title();
-            console.log(`📄 页面标题：${title}`);
-
-            await sleep(10000);
-            // ==================== 步骤 3: 点击 LOG IN → 选择 Publisher ====================
-            console.log('\n🔑 步骤 3: 点击 LOG IN → 选择 "As a publisher"...');
-            await clickLoginDropdown(page);
-
-            // 等待新页面/标签页打开（a 标签有 target="_blank"）
-            console.log('⏳ 等待 Publisher 登录页面打开...');
-            await sleep(5000);
-
-            // 在所有页面中查找 publisher 登录页（比直接取最后一个页面更健壮）
-            for (let attempt = 0; attempt < 6; attempt++) {
-                const allPages = useExternal ? await context.pages() : await browser.pages();
-                for (const p of allPages) {
-                    const pUrl = p.url();
-                    if (pUrl.includes('publishers.adsterra.com/login')) {
-                        publisherPage = p;
-                        console.log(`   ✅ 找到 Publisher 登录页: ${pUrl}`);
-                        break;
-                    }
-                }
-                if (publisherPage) break;
-                // 还没加载出来，等 2s 再试
-                console.log(`   ⏳ 等待新标签页加载... (${(attempt + 1) * 2}s)`);
-                await sleep(2000);
-            }
-
-            if (!publisherPage) {
-                // 没找到 publisher 页面，检查是否有新标签页打开
-                const allPages = useExternal ? await context.pages() : await browser.pages();
-                if (allPages.length > 1) {
-                    // 取最后一个页面作为 publisher 页面
-                    publisherPage = allPages[allPages.length - 1];
-                    console.log(`   ℹ️  使用最后打开的页面: ${publisherPage.url()}`);
-                } else {
-                    // 没有新标签页，使用当前页面
-                    publisherPage = page;
-                    console.log('   ℹ️  未检测到新标签页，使用当前页面');
-                }
-
-                // 如果当前页面不是 publisher 登录页，手动导航
-                const pUrl = publisherPage.url();
-                if (!pUrl.includes('publishers.adsterra.com/login')) {
-                    console.log('   🔗 手动导航到 Publisher 登录页面...');
-                    await publisherPage.goto('https://beta.publishers.adsterra.com/login', {
-                        waitUntil: 'load',
-                        timeout: 60000
+                // AdsPower 模式：直接从 Publisher 登录页启动。
+                // 首页 adsterra.com 在部分出口 IP 上会返回 403 nginx，且首页 → Log in →
+                // 新标签页 → 等 30s 的链路既慢又多余；登录页本身可以正常访问。
+                // ==================== 步骤 1: 直接访问 Publisher 登录页 ====================
+                console.log('\n🌐 步骤 1: 直接访问 Publisher 登录页 ...');
+                publisherPage = page;
+                await publisherPage.bringToFront();
+                try {
+                    const resp = await publisherPage.goto('https://beta.publishers.adsterra.com/login', {
+                        waitUntil: 'domcontentloaded',
+                        timeout: 120000,
                     });
-                    await sleep(3000);
-                    console.log(`   📍 最终 URL: ${publisherPage.url()}`);
+                    console.log(`📄 登录页响应: ${resp ? resp.status() : 'N/A'} | ${publisherPage.url()}`);
+                } catch (e) {
+                    const currentUrl = publisherPage.url();
+                    if (!currentUrl.includes('beta.publishers.adsterra.com')) {
+                        throw new Error(`登录页加载失败，当前 URL: ${currentUrl}（${e.message}）`);
+                    }
+                    console.log('⚠️  登录页加载超时，但已在目标域名，继续等待表单...');
                 }
-            }
 
-            // 切换到 publisher 页面
-            await publisherPage.setViewport({ width: 1920, height: 1080 });
-            await publisherPage.bringToFront();
-            await sleep(30000);
+                // 登录页是 SPA：等表单渲染出来（表单出现即说明 Turnstile 未阻断页面）
+                console.log('   ⏳ 等待登录表单渲染...');
+                loginFormReady = await publisherPage.waitForSelector('input#text-field-login, input[name="login"]', { timeout: 90000 })
+                    .then(() => true)
+                    .catch(() => { console.log('   ⚠️  等待登录表单超时，回退到 Cloudflare 检测...'); return false; });
+                if (loginFormReady) console.log('   ✅ 登录表单已渲染');
+
+                // Cookiebot 弹窗会遮住页面，并可能拦截第三方 Turnstile 脚本；
+                // 先点 "Allow all" 授权，避免等待 40~70s 才通过挑战
+                await closeCookieDialog(publisherPage);
+
+                await publisherPage.setViewport({ width: 1920, height: 1080 });
+                await sleep(3000);
             } // 结束非裸启动分支
 
             // ==================== 步骤 4: 等待 Cloudflare 挑战完成（登录页） ====================

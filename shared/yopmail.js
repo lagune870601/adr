@@ -372,6 +372,177 @@ const VERIFICATION_CODE_PATTERNS = [
     /code[:\s]*([\da-f]{6,8})/i,
 ];
 
+/**
+ * 基于已有 Puppeteer Page 的 yopmail 阅读器（适配 2026 新版 /wm 布局）。
+ *
+ * 与上面的 YopmailReader 不同，这个类不启动新的浏览器进程：
+ * 直接复用调用方浏览器（例如 AdsPower 环境）里新开的标签页访问 yopmail。
+ * 好处：
+ *   - 走同一个浏览器环境的代理出口，不会暴露本机 IP；
+ *   - AdsPower 浏览器里访问 yopmail 不会触发 Cloudflare Turnstile；
+ *   - 省去 CloakBrowser 启动 + 25s 等待，取码更快。
+ *
+ * 新版布局 DOM：
+ *   #wminboxmain .m             邮件列表项
+ *   .m .lmh / .lmf / .lms       时间 / 发件人 / 主题
+ *   .m button.lm                点击打开邮件
+ *   .wm-subject                 当前邮件主题
+ *   #wm-mail-body iframe        邮件正文（同源，可读 contentDocument）
+ *   #refresh                    刷新收件箱
+ * 同时兼容旧版 #ifinbox / #ifmail 布局作为回退。
+ */
+export class YopmailPageReader {
+    constructor(page, { ownsPage = false } = {}) {
+        this.page = page;
+        this.ownsPage = ownsPage;
+        this.prefix = '';
+    }
+
+    async open(prefix, { timeoutMs = 90000 } = {}) {
+        this.prefix = prefix;
+        const url = `https://yopmail.net/?login=${encodeURIComponent(prefix)}`;
+        await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const ready = await this.page.evaluate(() => {
+                if (document.querySelector('#wminboxmain, #wminbox, #webmail.wm-unified')) return true;
+                if (document.getElementById('ifinbox')) return true;
+                return false;
+            }).catch(() => false);
+            if (ready) return this;
+            await sleep(2000);
+        }
+        throw new Error('yopmail 收件箱未就绪（可能有 Turnstile 挑战或网络问题）');
+    }
+
+    async listMessages() {
+        return this.page.evaluate(() => {
+            const inbox = document.getElementById('wminboxmain');
+            if (inbox) {
+                return Array.from(inbox.querySelectorAll('.m')).map((el, index) => {
+                    const time = (el.querySelector('.lmh')?.innerText || '').replace(/\s+/g, ' ').trim();
+                    const sender = (el.querySelector('.lmf')?.innerText || '').replace(/\s+/g, ' ').trim();
+                    const subject = (el.querySelector('.lms')?.innerText || '').replace(/\s+/g, ' ').trim();
+                    return {
+                        index,
+                        id: el.id || '',
+                        time,
+                        sender,
+                        subject,
+                        text: `${time} ${sender} ${subject}`.trim().slice(0, 200),
+                    };
+                });
+            }
+            // 旧版布局回退
+            const doc = document.getElementById('ifinbox')?.contentDocument;
+            if (!doc) return [];
+            return Array.from(doc.querySelectorAll('.m')).map((el, index) => ({
+                index,
+                id: el.id || '',
+                text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+            }));
+        }).catch(() => []);
+    }
+
+    /**
+     * 打开列表中第 index 封邮件，并等待正文加载完成（主题匹配 + 正文非空）。
+     */
+    async openMessage(index, { timeoutMs = 20000 } = {}) {
+        const clicked = await this.page.evaluate((idx) => {
+            const inbox = document.getElementById('wminboxmain');
+            if (inbox) {
+                const items = Array.from(inbox.querySelectorAll('.m'));
+                const item = items[idx];
+                if (!item) return { ok: false, error: `item ${idx} not found`, count: items.length };
+                const subject = (item.querySelector('.lms')?.innerText || '').trim();
+                const button = item.querySelector('button.lm');
+                if (button) button.click(); else item.click();
+                return { ok: true, subject };
+            }
+            const doc = document.getElementById('ifinbox')?.contentDocument;
+            if (!doc) return { ok: false, error: 'ifinbox not accessible' };
+            const items = Array.from(doc.querySelectorAll('.m'));
+            const item = items[idx];
+            if (!item) return { ok: false, error: `item ${idx} not found`, count: items.length };
+            const button = item.querySelector('button.lm');
+            if (button) button.click(); else item.click();
+            return { ok: true, subject: '' };
+        }, index);
+        if (!clicked.ok) return clicked;
+
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const loaded = await this.page.evaluate((expectedSubject) => {
+                // 新版 /wm：正文在 #wm-mail-body iframe 中
+                const frame = document.getElementById('wm-mail-body');
+                if (frame) {
+                    const curSubject = (document.querySelector('.wm-subject')?.innerText || '').trim();
+                    if (expectedSubject && curSubject && curSubject !== expectedSubject) return false;
+                    try {
+                        const body = frame.contentDocument?.body;
+                        const text = (body?.innerText || '').trim();
+                        return text.length > 20 && (body?.innerHTML || '').length > 100;
+                    } catch (_) {
+                        return false;
+                    }
+                }
+                // 旧版布局回退
+                const doc = document.getElementById('ifmail')?.contentDocument;
+                if (!doc || !doc.body) return false;
+                return doc.body.innerText.trim().length > 20 && doc.body.innerHTML.length > 300;
+            }, clicked.subject).catch(() => false);
+            if (loaded) return clicked;
+            await sleep(1000);
+        }
+        return clicked;
+    }
+
+    async readMessage() {
+        return this.page.evaluate(() => {
+            // 新版 /wm
+            const subjectEl = document.querySelector('.wm-subject');
+            const frame = document.getElementById('wm-mail-body');
+            if (subjectEl && frame) {
+                let bodyText = '';
+                try { bodyText = frame.contentDocument?.body?.innerText || ''; } catch (_) {}
+                return {
+                    found: bodyText.trim().length > 0,
+                    subject: (subjectEl.innerText || '').trim(),
+                    sender: (document.querySelector('.wm-sender-value')?.innerText || '').trim(),
+                    bodyText: bodyText.slice(0, 4000),
+                    links: [],
+                };
+            }
+            // 旧版布局回退
+            const doc = document.getElementById('ifmail')?.contentDocument;
+            if (!doc || !doc.body) return { found: false };
+            const bodyText = doc.body.innerText || '';
+            return {
+                found: bodyText.trim().length > 0,
+                subject: doc.querySelector('.msubject, .subject, [class*="subject" i]')?.innerText?.trim() || '',
+                bodyText: bodyText.slice(0, 4000),
+                links: [],
+            };
+        }).catch(e => ({ found: false, error: e.message }));
+    }
+
+    async refresh({ waitMs = 3000 } = {}) {
+        await this.page.evaluate(() => {
+            const btn = document.getElementById('refresh');
+            if (btn) btn.click();
+        }).catch(() => {});
+        await sleep(waitMs);
+    }
+
+    async close() {
+        if (this.ownsPage && this.page) {
+            await this.page.close().catch(() => {});
+            this.page = null;
+        }
+    }
+}
+
 export function extractVerificationCode(text = '') {
     for (const p of VERIFICATION_CODE_PATTERNS) {
         const m = text.match(p);
