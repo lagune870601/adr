@@ -924,11 +924,10 @@ function makeShift(name, region, tz, locale, weights, links, socials, visitsPerD
 async function run() {
     const params = parseArgs();
     const groups = loadUrlGroups(params.urlsFile);
-    if (groups.us.length === 0) {
-        throw new Error('美国班目标链接为空（visit-links.json 的 us 数组）');
-    }
 
-    const socialsUs = loadUrlList(params.socialFile, '社媒入口(US)');
+    const socialsUs = groups.us.length > 0
+        ? loadUrlList(params.socialFile, '社媒入口(US)')
+        : [];
     const socialsJp = groups.jp.length > 0
         ? loadUrlList(params.socialJpFile, '社媒入口(JP)')
         : [];
@@ -942,10 +941,15 @@ async function run() {
     headlessFlag = params.headless;
     slotPool.limit = params.maxConcurrency;
 
-    const shifts = [makeShift(
-        'us', 'US', 'America/New_York', 'en-US',
-        US_HOURLY_WEIGHTS, groups.us, socialsUs, params.visitsPerDayUs,
-    )];
+    const shifts = [];
+    if (groups.us.length === 0) {
+        console.log('⚠️  美国班链接为空（visit-links.json 的 us 数组），跳过美国班');
+    } else {
+        shifts.push(makeShift(
+            'us', 'US', 'America/New_York', 'en-US',
+            US_HOURLY_WEIGHTS, groups.us, socialsUs, params.visitsPerDayUs,
+        ));
+    }
     if (groups.jp.length === 0) {
         console.log('⚠️  日本班链接为空（visit-links.json 的 jp 数组），跳过日本班');
     } else {
@@ -971,6 +975,11 @@ async function run() {
         ));
     }
 
+    if (shifts.length === 0) {
+        console.log('⚠️  所有班次的目标链接均为空，无可执行任务，退出');
+        return;
+    }
+
     console.log(`🚀 启动 CloakBrowser (adsterras ${shifts.length} 班社媒点击访问器)...`);
     for (const s of shifts) {
         const proxyDesc = s.proxyMode === 'auth'
@@ -980,7 +989,9 @@ async function run() {
             `时区 ${s.tz} | 语言 ${s.locale} | 日均 ${s.visitsPerDay}/链接`);
     }
     console.log(`📋 链接文件: ${params.urlsFile}`);
-    console.log(`📋 社媒入口(US): ${socialsUs.length} 条 | 文件: ${params.socialFile}`);
+    if (groups.us.length > 0) {
+        console.log(`📋 社媒入口(US): ${socialsUs.length} 条 | 文件: ${params.socialFile}`);
+    }
     if (groups.jp.length > 0) {
         console.log(`📋 社媒入口(JP): ${socialsJp.length} 条 | 文件: ${params.socialJpFile}`);
     }
