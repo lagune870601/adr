@@ -8,7 +8,7 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // ==================== 配置常量 ====================
 
 // 写死要打开的账号（对应 account_info.account）
-const ACCOUNT = '19957889309';
+const ACCOUNT = 'calmrobin@zeoid.info';
 
 // ==================== Cookie 格式转换 ====================
 
