@@ -12,6 +12,7 @@ import { createLinkCrawler } from './create-link.js';
 import { createPayoutCrawler } from './create-payout.js';
 import { changeNameCrawler } from './change-name.js';
 import { updateUsdtAddressCrawler } from './update-usdt-address.js';
+import { registerRailwayCrawler } from './register-railway.js';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const POLL_INTERVAL = 10000;  // 无任务时轮询间隔（毫秒）
@@ -19,6 +20,7 @@ const POLL_INTERVAL = 10000;  // 无任务时轮询间隔（毫秒）
 // 任务类型 → 爬虫函数映射
 const CRAWLER_DISPATCH = {
     'REGISTER': signupCrawler,
+    'REGISTER_RAILWAY': registerRailwayCrawler,
     //'REGISTER_ADZ': signupAdzCrawler,
     'LOGIN': loginCrawler,
     //'ACCOUNT': accountCrawler,
@@ -84,7 +86,7 @@ async function executeTask(task) {
 
         // 3. 需要账号 cookie 的任务：从 adsterra_account 获取 cookies
         //    （注册类任务自身创建账号，无需预取 cookie）
-        const NO_COOKIE_TYPES = ['REGISTER', 'REGISTER_ADZ', 'LOGIN'];
+        const NO_COOKIE_TYPES = ['REGISTER', 'REGISTER_ADZ', 'REGISTER_RAILWAY', 'LOGIN'];
         let cookies = null;
         if (!NO_COOKIE_TYPES.includes(task.task_type)) {
             console.log('\n📦 查询账号 cookies...');
