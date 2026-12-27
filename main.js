@@ -20,7 +20,7 @@ const POLL_INTERVAL = 10000;  // 无任务时轮询间隔（毫秒）
 // 任务类型 → 爬虫函数映射
 const CRAWLER_DISPATCH = {
     //'REGISTER': signupCrawler,
-    'REGISTER_RAILWAY': registerRailwayCrawler,
+    //'REGISTER_RAILWAY': registerRailwayCrawler,
     //'REGISTER_ADZ': signupAdzCrawler,
     //'LOGIN': loginCrawler,
     //'ACCOUNT': accountCrawler,
