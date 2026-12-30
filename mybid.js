@@ -5,7 +5,7 @@
  *   node mybid.js [--visits-per-day=300] [--ad-timeout-sec=60] [--after-click-sec=10]
  *     [--click-rate=1] [--headless]
  *
- * 数据列表来源: 数据库 mybid_account 表中 MYBID_ACCOUNT_ID 指定行的 url_config 字段，
+ * 数据列表来源: 数据库 account_info 表中 ACCOUNT_INFO_ID 指定行的 config 字段，
  * 启动时读取一次；DB_* 环境变量可覆盖 shared/db.js 中的默认连接参数。
  *
  * 简化版：保留指纹、排程、点击三项能力，不再对广告请求做域名白名单。
@@ -99,13 +99,13 @@ function parseArgs() {
     const envAfterClick = parseFloat(process.env.AFTER_CLICK_SEC);
     const envClickRate = parseFloat(process.env.CLICK_RATE);
     const envVisits = parseInt(process.env.VISITS_PER_DAY, 10);
-    const accountId = parseInt(process.env.MYBID_ACCOUNT_ID, 10);
-    if (!Number.isInteger(accountId) || accountId <= 0) {
-        throw new Error('缺少有效的 MYBID_ACCOUNT_ID 环境变量（需为正整数，对应 mybid_account.id）');
+    const accountInfoId = parseInt(process.env.ACCOUNT_INFO_ID, 10);
+    if (!Number.isInteger(accountInfoId) || accountInfoId <= 0) {
+        throw new Error('缺少有效的 ACCOUNT_INFO_ID 环境变量（需为正整数，对应 account_info.id）');
     }
 
     const params = {
-        accountId,
+        accountInfoId,
         adTimeoutSec: Number.isFinite(envAdTimeout) && envAdTimeout > 0 ? envAdTimeout : AD_TIMEOUT_SEC,
         afterClickSec: Number.isFinite(envAfterClick) && envAfterClick >= 0 ? envAfterClick : AFTER_CLICK_SEC,
         clickProbability: Number.isFinite(envClickRate) && envClickRate >= 0 && envClickRate <= 1 ? envClickRate : CLICK_PROBABILITY,
@@ -136,34 +136,37 @@ function parseArgs() {
 
 // ==================== 数据列表 ====================
 
-async function loadEntries(accountId) {
+async function loadEntries(accountInfoId) {
     let connection;
     let rawConfig;
     try {
         connection = await mysql.createConnection(DB);
         const [rows] = await connection.execute(
-            'SELECT url_config FROM mybid_account WHERE id = ? LIMIT 1',
-            [accountId]
+            'SELECT config FROM account_info WHERE id = ? LIMIT 1',
+            [accountInfoId]
         );
         if (rows.length === 0) {
-            throw new Error(`mybid_account 中不存在 id=${accountId} 的记录`);
+            throw new Error(`account_info 中不存在 id=${accountInfoId} 的记录`);
         }
-        rawConfig = rows[0].url_config;
+        rawConfig = rows[0].config;
     } catch (e) {
-        throw new Error(`读取 mybid_account#${accountId}.url_config 失败: ${e.message}`);
+        throw new Error(`读取 account_info#${accountInfoId}.config 失败: ${e.message}`);
     } finally {
         if (connection) await connection.end().catch(() => {});
+    }
+    if (rawConfig === null || rawConfig === undefined || rawConfig === '') {
+        throw new Error(`account_info#${accountInfoId}.config 为空`);
     }
     let arr = rawConfig;
     if (typeof rawConfig === 'string') {
         try {
             arr = JSON.parse(rawConfig);
         } catch (e) {
-            throw new Error(`url_config 不是合法 JSON: ${e.message}`);
+            throw new Error(`account_info#${accountInfoId}.config 不是合法 JSON: ${e.message}`);
         }
     }
     if (!Array.isArray(arr) || arr.length === 0) {
-        throw new Error('url_config 必须是非空数组');
+        throw new Error('config 必须是非空数组');
     }
     return arr.map((item, i) => {
         if (!item || typeof item !== 'object') {
@@ -969,14 +972,14 @@ async function roundRobinLoop(entries, params) {
 
 async function run() {
     const params = parseArgs();
-    const entries = await loadEntries(params.accountId);
+    const entries = await loadEntries(params.accountInfoId);
     headlessFlag = params.headless;
     for (const ad of entries.flatMap((e) => e.ads)) {
         stats.clicksByPos[ad.position] = stats.clicksByPos[ad.position] || 0;
     }
 
     console.log('🚀 启动 CloakBrowser (mBidadm 访问器)...');
-    console.log(`📋 数据列表: ${entries.length} 条 | 来源: mybid_account#${params.accountId}.url_config`);
+    console.log(`📋 数据列表: ${entries.length} 条 | 来源: account_info#${params.accountInfoId}.config`);
     console.log(`🎯 广告配置: 每页 ${entries.map((e) => e.ads.length).join('/')} 个 | 位置点击率 ` +
         entries.flatMap((e) => e.ads)
             .map((ad) => `${ad.position} ${((ad.clickRate ?? params.clickProbability) * 100).toFixed(0)}%`)

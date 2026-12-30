@@ -35,7 +35,7 @@ services:
       ip-allocator:
         condition: service_healthy
     environment:
-      MYBID_ACCOUNT_ID: "1"
+      ACCOUNT_INFO_ID: "1"
       DB_HOST: 166.0.19.103
       DB_PORT: "13307"
       DB_USER: root
