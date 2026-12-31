@@ -2,19 +2,21 @@
  * adspower-signup.js — AdsPower 浏览器 + Puppeteer 任务调度器
  *
  * 通过 AdsPower Local API 连接固定浏览器环境（带固定代理），用 Puppeteer 执行
- * Adsterra Publisher 的 REGISTER（注册）和 LOGIN（登录）任务。
+ * Adsterra Publisher 的 REGISTER（注册）、LOGIN（登录）以及 Railway 的
+ * REGISTER_RAILWAY（注册）任务。
  *
  * 用法：
  *   node adspower-signup.js
  *
  * 前置条件：
  *   - AdsPower 客户端已启动，Local API 已开启（端口 50325）
- *   - crawler_task 表中有 REGISTER 或 LOGIN 类型的待处理任务
+ *   - crawler_task 表中有 REGISTER / LOGIN / REGISTER_RAILWAY 类型的待处理任务
  */
 
 import puppeteer from 'puppeteer-core';
 import { signupCrawler } from './signup.js';
 import { loginCrawler } from './login.js';
+import { registerRailwayCrawler } from './register-railway.js';
 import { getTask, updateTaskStatus, retryTaskLater } from './shared/db.js';
 
 // ==================== 配置 ====================
@@ -434,6 +436,16 @@ async function setupBandwidthSaving(browser) {
                     return req.abort('blockedbyclient');
                 }
 
+                // railway.com 自身资源一律放行，避免影响 Turnstile 行为特征
+                try {
+                    const host = new URL(url).hostname.toLowerCase();
+                    if (host === 'railway.com' || host.endsWith('.railway.com')) {
+                        return req.continue();
+                    }
+                } catch {
+                    // URL 解析失败则走后续规则
+                }
+
                 const type = req.resourceType();
                 if (BLOCKED_RESOURCE_TYPES.has(type)) {
                     bandwidthStats.byType[type] = (bandwidthStats.byType[type] || 0) + 1;
@@ -471,7 +483,7 @@ async function setupBandwidthSaving(browser) {
         await attach(page);
     }
 
-    console.log('🧊 省流模式已开启：拦截 图片/媒体/字体 + 第三方统计域名');
+    console.log('🧊 省流模式已开启：拦截 图片/媒体/字体 + 第三方统计域名（railway.com/cloudflare.com 豁免）');
 }
 
 function logBandwidthStats() {
@@ -543,11 +555,15 @@ async function executeTask(task) {
             } finally {
                 await context.close().catch(() => {});
             }
+        } else if (task.task_type === 'REGISTER_RAILWAY') {
+            // registerRailwayCrawler 内部自行创建/关闭独立浏览器上下文，不关闭 AdsPower 浏览器
+            result = await registerRailwayCrawler(task, proxy, browser);
         } else {
             result = await signupCrawler(task, proxy, browser);
         }
     } catch (err) {
-        console.error(`💥 ${task.task_type === 'LOGIN' ? '登录' : '注册'}流程异常:`, err.message);
+        const label = task.task_type === 'LOGIN' ? '登录' : task.task_type === 'REGISTER_RAILWAY' ? 'Railway 注册' : '注册';
+        console.error(`💥 ${label}流程异常:`, err.message);
         result = { success: false, retryable: true, error: err.message };
     }
 
@@ -581,8 +597,8 @@ async function mainLoop() {
 
     while (!shuttingDown) {
         try {
-            console.log('\n📋 获取 REGISTER/LOGIN 任务...');
-            const task = await getTask(['REGISTER', 'LOGIN']);
+            console.log('\n📋 获取 REGISTER/LOGIN/REGISTER_RAILWAY 任务...');
+            const task = await getTask(['REGISTER', 'LOGIN', 'REGISTER_RAILWAY']);
             if (!task) {
                 await sleep(POLL_INTERVAL);
                 continue;

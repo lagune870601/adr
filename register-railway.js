@@ -3,9 +3,12 @@
  *
  * 流程：
  *   1. 读取任务里人工填写的 email（fana 临时邮箱，任意前缀 + fana 域名）
- *   2. 启动 CloakBrowser（有头、美国代理、英文/纽约时区）
- *   3. 打开 https://railway.com/ → 点击 Sign in → 弹窗底部 Log in using email
- *   4. 输入邮箱并触发失焦 → 等待 Cloudflare Turnstile 校验通过（Continue 可点击）
+ *   2. 优先使用外部传入的 AdsPower 浏览器（常驻环境 k1ke22he，固定代理），
+ *      每个任务创建独立浏览器上下文隔离 cookie；未传入时回退到 CloakBrowser 启动
+ *   3. 打开 https://railway.com/ → 模拟真人浏览/鼠标/输入 → 点击 Sign in →
+ *      弹窗底部 Log in using email
+ *   4. 输入邮箱并触发失焦 → 等待 Cloudflare Turnstile 校验通过（Continue 可点击），
+ *      超时未通过会刷新页面重试
  *   5. 点击 Continue → 轮询 fana 公共邮件接口拿到验证码 → 填入 → 点击 Verify
  *   6. 等待跳转到 https://railway.com/new，停留 60 秒
  *   7. 采集 railway 域 cookie（Chrome 扩展格式）与 localStorage，写入 account_info
@@ -36,6 +39,9 @@ const DEFAULT_TIMEOUT_MS = 30000;
 const SIGNIN_TIMEOUT_MS = 180000;
 // Cloudflare Turnstile 在代理延迟下可能需要 2~3 分钟
 const TURNSTILE_TIMEOUT_MS = 300000;
+// 等待 Turnstile 超过该时长仍未通过，则刷新页面重新走登录流程（同一任务内最多刷新 2 次）
+const TURNSTILE_REFRESH_AFTER_MS = 100000;
+const TURNSTILE_MAX_REFRESH = 2;
 // 等待验证码邮件
 const MAIL_TIMEOUT_MS = 180000;
 const MAIL_POLL_INTERVAL_MS = 3000;
@@ -65,40 +71,7 @@ async function withTimeout(promise, ms, label) {
     }
 }
 
-function randomSid() {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    let s = '';
-    for (let i = 0; i < 8; i++) s += chars[Math.floor(Math.random() * chars.length)];
-    return s;
-}
-
-/**
- * 取本次注册实际使用的代理。
- * NovProxy 固定 sid 对应的出口 IP（108.6.198.220）实测会被 Cloudflare Turnstile 卡死，
- * 因此默认在同一凭据下随机换 sid 拿新出口 IP；设置 RAILWAY_STICKY_PROXY=1 可保持原样。
- */
-function resolveProxy(proxy) {
-    if (!proxy || !proxy.url) {
-        throw new Error('缺少代理配置');
-    }
-    const m = /^(socks5:\/\/)([^:@]+)(?::([^@]*))?@(.+)$/i.exec(proxy.url);
-    if (!m || process.env.RAILWAY_STICKY_PROXY === '1') {
-        return {
-            url: proxy.url,
-            username: proxy.username,
-            password: proxy.password,
-        };
-    }
-    let username = m[2];
-    const password = m[3] || proxy.password || '';
-    if (!/sid-[^-]+/i.test(username)) {
-        return { url: proxy.url, username: proxy.username, password: proxy.password };
-    }
-    username = username.replace(/sid-[^-]+/i, `sid-${randomSid()}`);
-    const url = `${m[1]}${username}${m[3] !== undefined ? ':' + password : ''}@${m[4]}`;
-    log(`🔀 本次使用新代理会话 sid=${username.match(/sid-([^-]+)/i)?.[1]}`);
-    return { url, username, password };
-}
+const jitter = (min, max) => min + Math.random() * (max - min);
 
 // ==================== 数据库 ====================
 
@@ -239,11 +212,143 @@ async function findSignInButton(page) {
     });
 }
 
+const mouseStates = new WeakMap();
+
+async function getViewportSize(page) {
+    const st = mouseStates.get(page) || {};
+    if (!mouseStates.has(page)) mouseStates.set(page, st);
+    if (!st.viewport) {
+        try {
+            st.viewport = await page.evaluate(() => ({
+                width: window.innerWidth || 1440,
+                height: window.innerHeight || 900,
+            }));
+        } catch {
+            st.viewport = { width: 1440, height: 900 };
+        }
+    }
+    return st.viewport;
+}
+
+/** 多段曲线 + 随机速度的拟人鼠标移动 */
+async function humanMoveTo(page, targetX, targetY, { speedScale = 1 } = {}) {
+    let st = mouseStates.get(page);
+    if (!st) {
+        st = {};
+        mouseStates.set(page, st);
+    }
+    const vp = await getViewportSize(page);
+    if (!st.pos) {
+        st.pos = { x: jitter(vp.width * 0.25, vp.width * 0.75), y: jitter(vp.height * 0.25, vp.height * 0.75) };
+        await page.mouse.move(st.pos.x, st.pos.y).catch(() => {});
+    }
+    const start = st.pos;
+    const dx = targetX - start.x;
+    const dy = targetY - start.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) {
+        st.pos = { x: targetX, y: targetY };
+        return;
+    }
+    // 随机二次贝塞尔控制点，让轨迹略带弧度
+    const nx = -dy / dist;
+    const ny = dx / dist;
+    const bend = jitter(-1, 1) * Math.min(90, dist * 0.25);
+    const ctrl = {
+        x: (start.x + targetX) / 2 + nx * bend,
+        y: (start.y + targetY) / 2 + ny * bend,
+    };
+    const steps = Math.max(14, Math.min(70, Math.round(dist / 7) + Math.floor(jitter(0, 8))));
+    const duration = Math.max(200, Math.min(1000, dist * 0.75 + jitter(80, 240))) * speedScale;
+    for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const e = t * t * (3 - 2 * t);
+        const u = 1 - e;
+        const x = u * u * start.x + 2 * u * e * ctrl.x + e * e * targetX + jitter(-0.5, 0.5);
+        const y = u * u * start.y + 2 * u * e * ctrl.y + e * e * targetY + jitter(-0.5, 0.5);
+        await page.mouse.move(x, y).catch(() => {});
+        if (i < steps) await sleep(Math.max(2, (duration / steps) * jitter(0.6, 1.4)));
+    }
+    st.pos = { x: targetX, y: targetY };
+}
+
+/** 逐字符随机延迟输入，中间偶尔停顿 */
+async function humanType(page, text) {
+    for (let i = 0; i < text.length; i++) {
+        if (i > 0 && Math.random() < 0.12) await sleep(jitter(150, 400));
+        await page.keyboard.type(text[i]);
+        await sleep(jitter(55, 150));
+    }
+}
+
+/** 拟人空闲：小幅随机鼠标移动，可选轻微滚动（滚动后会滚回原位） */
+async function humanIdle(page, ms, { allowScroll = false } = {}) {
+    const deadline = Date.now() + ms;
+    const vp = await getViewportSize(page);
+    while (Date.now() < deadline) {
+        let st = mouseStates.get(page);
+        if (!st) {
+            st = {};
+            mouseStates.set(page, st);
+        }
+        const from = st.pos || { x: jitter(vp.width * 0.3, vp.width * 0.7), y: jitter(vp.height * 0.3, vp.height * 0.7) };
+        const x = Math.min(Math.max(10, from.x + jitter(-70, 70)), vp.width - 10);
+        const y = Math.min(Math.max(10, from.y + jitter(-40, 40)), vp.height - 10);
+        await humanMoveTo(page, x, y, { speedScale: jitter(0.8, 1.3) });
+        if (allowScroll && Math.random() < 0.3) {
+            const sy = Math.round(jitter(-120, 120));
+            await page.mouse.wheel({ deltaY: sy }).catch(() => {});
+            await sleep(jitter(150, 350));
+            await page.mouse.wheel({ deltaY: -sy }).catch(() => {});
+        }
+        const remain = deadline - Date.now();
+        if (remain > 0) await sleep(Math.min(jitter(150, 450), remain));
+    }
+}
+
 async function mouseClick(page, pos, label) {
-    await page.mouse.move(pos.x, pos.y, { steps: 8 });
-    await sleep(150 + Math.floor(Math.random() * 150));
-    await page.mouse.click(pos.x, pos.y);
-    if (label) log(`   🖱️ 点击 ${label} (${pos.x}, ${pos.y})`);
+    const x = pos.x + jitter(-2, 2);
+    const y = pos.y + jitter(-2, 2);
+    await humanMoveTo(page, x, y);
+    await sleep(jitter(70, 200));
+    await page.mouse.down().catch(() => {});
+    await sleep(jitter(40, 100));
+    await page.mouse.up().catch(() => {});
+    if (label) log(`   🖱️ 点击 ${label} (${Math.round(x)}, ${Math.round(y)})`);
+}
+
+/** 若出现 Osano cookie 弹窗，先点接受/关闭 */
+async function dismissCookieBanner(page) {
+    try {
+        const btn = await page.evaluate(() => {
+            const isVisible = (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && el.offsetParent !== null;
+            };
+            const roots = [...document.querySelectorAll('[id^="osano"], [class*="osano"]')];
+            if (roots.length === 0) return null;
+            for (const root of roots) {
+                for (const b of root.querySelectorAll('button, [role="button"]')) {
+                    if (!isVisible(b)) continue;
+                    const text = (b.innerText || '').trim();
+                    const aria = (b.getAttribute('aria-label') || '').trim();
+                    if (/^(accept( all)?( cookies)?|allow all|got it|i agree|ok)$/i.test(text) || /accept/i.test(aria)) {
+                        const r = b.getBoundingClientRect();
+                        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), text: text || aria };
+                    }
+                }
+            }
+            return null;
+        });
+        if (btn) {
+            await mouseClick(page, btn, `cookie 弹窗 [${btn.text}]`);
+            await sleep(600);
+            return true;
+        }
+    } catch {
+        // 忽略
+    }
+    return false;
 }
 
 /** 找 Railway 登录弹窗内指定文本的按钮坐标及禁用状态 */
@@ -399,7 +504,7 @@ async function fillOtpCode(page, code) {
     // 清空已有内容
     await page.keyboard.press('Control+A').catch(() => {});
     await page.keyboard.press('Backspace').catch(() => {});
-    await page.keyboard.type(code, { delay: 80 + Math.floor(Math.random() * 60) });
+    await humanType(page, code);
     await sleep(500);
 
     let token = await readToken();
@@ -412,7 +517,7 @@ async function fillOtpCode(page, code) {
             await mouseClick(page, { x: box.x, y: box.y });
             await sleep(120);
             await page.keyboard.press('Control+A').catch(() => {});
-            await page.keyboard.type(code[i], { delay: 60 });
+            await humanType(page, code[i]);
             await sleep(120);
         }
         await sleep(400);
@@ -482,11 +587,99 @@ async function captureStorageState(page) {
 // ==================== 主流程 ====================
 
 /**
+ * 打开首页 → 登录弹窗 → 输入邮箱 → 等待 Turnstile 通过（Continue 可点击）。
+ * @returns {Promise<{clicked: boolean, waitedMs: number}>}
+ */
+async function emailLoginUntilContinue(page, email, { refreshAfterMs }) {
+    // 5. 打开首页，等待 Sign in 渲染
+    log('\n🌐 步骤 1: 打开 https://railway.com/ ...');
+    await page.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    await page.bringToFront().catch(() => {});
+    await dismissCookieBanner(page);
+    // 模拟真人先浏览首页：随机滚动 + 轻微鼠标移动 + 停留
+    await humanIdle(page, jitter(2000, 5000), { allowScroll: true });
+    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
+
+    const signInPos = await waitFor(page, () => findSignInButton(page), SIGNIN_TIMEOUT_MS, 'Sign in 按钮渲染');
+    if (!signInPos) {
+        throw new Error('等待 Sign in 按钮超时');
+    }
+    log(`   ✅ Sign in 按钮已出现 (${signInPos.x}, ${signInPos.y})`);
+    await mouseClick(page, signInPos, 'Sign in');
+
+    // 6. 等待登录弹窗并点击 Log in using email
+    log('\n📦 步骤 2: 登录弹窗 → Log in using email');
+    const emailLink = await waitFor(page, async () => {
+        const btn = await findDialogButton(page, 'Log in using email');
+        return btn.found ? btn : null;
+    }, 30000, '登录弹窗出现');
+    if (!emailLink) {
+        throw new Error('点击 Sign in 后未出现登录弹窗 / Log in using email');
+    }
+    await mouseClick(page, emailLink, 'Log in using email');
+
+    // 7. 输入邮箱并触发失焦
+    log('\n📧 步骤 3: 输入邮箱');
+    const emailInput = await waitFor(page, () => findVisibleEmailInput(page), 20000, 'email 输入框');
+    if (!emailInput) {
+        throw new Error('未出现 email 输入框');
+    }
+    await mouseClick(page, emailInput, 'email 输入框');
+    await sleep(jitter(150, 350));
+    await humanType(page, email);
+    await sleep(jitter(300, 600));
+    // 触发失焦：点击弹窗标题区域，兜底 Tab
+    const titlePos = await page.evaluate(() => {
+        const dialogs = [...document.querySelectorAll('[role="dialog"], dialog')];
+        const d = dialogs.find((x) => /Welcome to Railway/i.test(x.innerText || ''));
+        if (!d) return null;
+        for (const el of d.querySelectorAll('*')) {
+            if ((el.innerText || '').trim() === 'Welcome to Railway') {
+                const r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) {
+                    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+                }
+            }
+        }
+        return null;
+    });
+    if (titlePos) {
+        await mouseClick(page, titlePos);
+    } else {
+        await page.keyboard.press('Tab');
+    }
+    log(`   ✅ 已输入邮箱并触发失焦: ${email}`);
+
+    // 8. 等待 Cloudflare 校验通过（Continue 可点击）
+    log('\n🛡️ 步骤 4: 等待 Cloudflare Turnstile 校验...');
+    const t0 = Date.now();
+    let lastHint = 0;
+    while (Date.now() - t0 < refreshAfterMs) {
+        const btn = await findDialogButton(page, 'Continue');
+        if (btn.found && !btn.disabled) {
+            log(`   ✅ Continue 已可点击（等待 ${Math.round((Date.now() - t0) / 1000)}s）`);
+            await sleep(jitter(150, 400));
+            await mouseClick(page, btn, 'Continue');
+            return { clicked: true, waitedMs: Date.now() - t0 };
+        }
+        if (Date.now() - lastHint > 15000) {
+            lastHint = Date.now();
+            log(`   ⏳ 等待 Continue 可点击...（已等 ${Math.round((Date.now() - t0) / 1000)}s，disabled=${btn.found ? btn.disabled : '未找到'}）`);
+            // 等待期间做一次很小幅度的鼠标移动，避免页面完全静止
+            await humanIdle(page, jitter(200, 450));
+        }
+        await sleep(jitter(1200, 1800));
+    }
+    return { clicked: false, waitedMs: Date.now() - t0 };
+}
+
+/**
  * @param {object} task - crawler_task 行，需要 task.email
- * @param {object} proxy - createProxy() 返回的代理
+ * @param {object} proxy - 代理信息（AdsPower 模式下仅用于日志，实际代理由环境配置决定）
+ * @param {object} [existingBrowser] - 由 adspower-signup.js 传入的 AdsPower 浏览器；不传则回退 CloakBrowser
  * @returns {Promise<{success: boolean, retryable: boolean, error: string|null}>}
  */
-export async function registerRailwayCrawler(task, proxy) {
+export async function registerRailwayCrawler(task, proxy, existingBrowser = null) {
     const email = String(task?.email || '').trim();
     log(`🚀 REGISTER_RAILWAY 爬虫: ${email || '(空)'}`);
     log(`   任务 ID: ${task?.id}`);
@@ -541,103 +734,62 @@ export async function registerRailwayCrawler(task, proxy) {
     }
 
     let browser = null;
+    let context = null;
     let page = null;
 
     try {
-        const effectiveProxy = resolveProxy(proxy);
-        log(`   📡 代理: ${proxy.host}:${proxy.port}（会话已按需刷新）`);
-        browser = await launch({
-            headless: false,
-            proxy: effectiveProxy.url,
-            humanize: true,
-            timezone: 'America/New_York',
-            locale: 'en-US',
-            args: [
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-dev-shm-usage',
-                '--disable-accelerated-2d-canvas',
-                '--disable-gpu',
-            ],
-        });
-        page = await browser.newPage();
+        if (proxy) {
+            log(`   📡 环境代理: ${proxy.host}:${proxy.port}`);
+        }
+        if (existingBrowser) {
+            // 使用 adsPower 常驻浏览器，但每个任务用独立上下文隔离 cookie/localStorage
+            log('   🌐 使用 AdsPower 浏览器（独立上下文隔离）');
+            browser = existingBrowser;
+            context = await browser.createBrowserContext();
+            page = await context.newPage();
+        } else {
+            log('   🌐 未传入外部浏览器，回退使用 CloakBrowser 启动');
+            browser = await launch({
+                headless: false,
+                proxy: proxy?.url,
+                humanize: true,
+                timezone: 'America/New_York',
+                locale: 'en-US',
+                args: [
+                    '--no-sandbox',
+                    '--disable-setuid-sandbox',
+                    '--disable-dev-shm-usage',
+                    '--disable-accelerated-2d-canvas',
+                    '--disable-gpu',
+                ],
+            });
+            page = await browser.newPage();
+        }
         page.setDefaultNavigationTimeout(NAV_TIMEOUT_MS);
         page.setDefaultTimeout(DEFAULT_TIMEOUT_MS);
-        await page.setViewport({ width: 1920, height: 1080 });
+        // 不再 setViewport：沿用 AdsPower 环境真实窗口尺寸，避免与指纹窗口尺寸冲突
 
-        // 5. 打开首页，等待 Sign in 渲染
-        log('\n🌐 步骤 1: 打开 https://railway.com/ ...');
-        await page.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
-        const signInPos = await waitFor(page, () => findSignInButton(page), SIGNIN_TIMEOUT_MS, 'Sign in 按钮渲染');
-        if (!signInPos) {
-            throw new Error('等待 Sign in 按钮超时');
-        }
-        log(`   ✅ Sign in 按钮已出现 (${signInPos.x}, ${signInPos.y})`);
-        await mouseClick(page, signInPos, 'Sign in');
-
-        // 6. 等待登录弹窗并点击 Log in using email
-        log('\n📦 步骤 2: 登录弹窗 → Log in using email');
-        const emailLink = await waitFor(page, async () => {
-            const btn = await findDialogButton(page, 'Log in using email');
-            return btn.found ? btn : null;
-        }, 30000, '登录弹窗出现');
-        if (!emailLink) {
-            throw new Error('点击 Sign in 后未出现登录弹窗 / Log in using email');
-        }
-        await mouseClick(page, emailLink, 'Log in using email');
-
-        // 7. 输入邮箱并触发失焦
-        log('\n📧 步骤 3: 输入邮箱');
-        const emailInput = await waitFor(page, () => findVisibleEmailInput(page), 20000, 'email 输入框');
-        if (!emailInput) {
-            throw new Error('未出现 email 输入框');
-        }
-        await page.mouse.move(emailInput.x, emailInput.y, { steps: 6 });
-        await sleep(150);
-        await page.mouse.click(emailInput.x, emailInput.y);
-        await sleep(250);
-        await page.keyboard.type(email, { delay: 60 + Math.floor(Math.random() * 50) });
-        await sleep(400);
-        // 触发失焦：点击弹窗标题区域，兜底 Tab
-        const titlePos = await page.evaluate(() => {
-            const dialogs = [...document.querySelectorAll('[role="dialog"], dialog')];
-            const d = dialogs.find((x) => /Welcome to Railway/i.test(x.innerText || ''));
-            if (!d) return null;
-            for (const el of d.querySelectorAll('*')) {
-                if ((el.innerText || '').trim() === 'Welcome to Railway') {
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) {
-                        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-                    }
-                }
+        // 5~8. 首页 → 登录弹窗 → 输入邮箱 → 等待 Turnstile；长时间未通过则刷新页面重试
+        const maxAttempts = TURNSTILE_MAX_REFRESH + 1;
+        let continueReady = false;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const allowRefresh = attempt < maxAttempts;
+            const waitMs = allowRefresh ? TURNSTILE_REFRESH_AFTER_MS : TURNSTILE_TIMEOUT_MS;
+            if (attempt > 1) {
+                log(`\n🔄 第 ${attempt}/${maxAttempts} 次尝试：刷新页面重新登录...`);
             }
-            return null;
-        });
-        if (titlePos) {
-            await mouseClick(page, titlePos);
-        } else {
-            await page.keyboard.press('Tab');
-        }
-        log(`   ✅ 已输入邮箱并触发失焦: ${email}`);
-
-        // 8. 等待 Cloudflare 校验通过（Continue 可点击）
-        log('\n🛡️ 步骤 4: 等待 Cloudflare Turnstile 校验...');
-        const t0 = Date.now();
-        let lastHint = 0;
-        const continueReady = await waitFor(page, async () => {
-            const btn = await findDialogButton(page, 'Continue');
-            if (btn.found && !btn.disabled) return btn;
-            if (Date.now() - lastHint > 15000) {
-                lastHint = Date.now();
-                log(`   ⏳ 等待 Continue 可点击...（已等 ${Math.round((Date.now() - t0) / 1000)}s，disabled=${btn.found ? btn.disabled : '未找到'}）`);
+            const res = await emailLoginUntilContinue(page, email, { refreshAfterMs: waitMs });
+            if (res.clicked) {
+                continueReady = true;
+                break;
             }
-            return null;
-        }, TURNSTILE_TIMEOUT_MS, ' Cloudflare 校验通过（Continue 可点击）', 1500);
+            if (allowRefresh) {
+                log(`   ⚠️ Turnstile 等待 ${Math.round(res.waitedMs / 1000)}s 未通过，即将刷新页面重试`);
+            }
+        }
         if (!continueReady) {
             throw new Error('Cloudflare Turnstile 校验超时，Continue 一直不可点击');
         }
-        log(`   ✅ Continue 已可点击（等待 ${Math.round((Date.now() - t0) / 1000)}s）`);
-        await mouseClick(page, continueReady, 'Continue');
 
         // 9. 等待验证码步骤出现
         log('\n🔐 步骤 5: 等待验证码页面...');
@@ -775,7 +927,11 @@ export async function registerRailwayCrawler(task, proxy) {
         }
         return { success: false, retryable: true, error: e.message };
     } finally {
-        if (browser) {
+        // 只关闭本次任务创建的上下文，不关闭 AdsPower 常驻浏览器
+        if (context) {
+            await context.close().catch(() => {});
+        }
+        if (!existingBrowser && browser) {
             await browser.close().catch(() => {});
         }
     }
